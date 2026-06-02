@@ -1,0 +1,102 @@
+"""Reporting namespace tools."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from repoagent.registry import ToolRegistry, ToolSpec
+from repoagent.tools.base import ToolContext, relpath
+
+
+def _schema(**properties: str) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {key: {"type": value} for key, value in properties.items()},
+    }
+
+
+def register(registry: ToolRegistry) -> None:
+    def add(name: str, description: str, handler, **inputs: str) -> None:
+        registry.register(
+            ToolSpec(
+                name=f"report.{name}",
+                namespace="report",
+                description=description,
+                input_schema=_schema(**inputs),
+                output_schema={"type": "object"},
+                handler=handler,
+                tags={"reporting", "markdown", name},
+            )
+        )
+
+    add("write_markdown", "Write a Markdown report file.", write_markdown, path="string", title="string")
+    add("append_section", "Append a section to a Markdown report.", append_section, path="string")
+    add("render_json", "Render structured data as JSON text.", render_json, data="object")
+    add("build_review", "Build a repository review report from structured inputs.", build_review)
+    add("emit_artifact", "Emit a named structured artifact for downstream tools.", emit_artifact)
+
+
+def write_markdown(ctx: ToolContext) -> dict[str, object]:
+    path = ctx.path(ctx.args["path"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    title = str(ctx.args.get("title", "RepoAgent Report"))
+    body = str(ctx.args.get("body", ""))
+    path.write_text(f"# {title}\n\n{body.rstrip()}\n", encoding="utf-8")
+    return {"path": relpath(ctx.root, path), "title": title}
+
+
+def append_section(ctx: ToolContext) -> dict[str, object]:
+    path = ctx.path(ctx.args["path"])
+    heading = str(ctx.args.get("heading", "Section"))
+    body = str(ctx.args.get("body", ""))
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n## {heading}\n\n{body.rstrip()}\n")
+    return {"path": relpath(ctx.root, path), "heading": heading}
+
+
+def render_json(ctx: ToolContext) -> dict[str, object]:
+    data = ctx.args.get("data", {})
+    return {"json": json.dumps(data, indent=2, sort_keys=True, default=str)}
+
+
+def build_review(ctx: ToolContext) -> dict[str, object]:
+    inventory = ctx.args.get("inventory", {})
+    risk = ctx.args.get("risk", {})
+    subagent = ctx.args.get("subagent", {})
+    tests = ctx.args.get("tests", {})
+    findings = list(subagent.get("findings", []))
+    lines = [
+        "## Executive Summary",
+        "",
+        f"- Risk level: **{risk.get('level', 'unknown')}** (score {risk.get('score', 'n/a')})",
+        f"- Files inventoried: {inventory.get('count', inventory.get('files', 'n/a'))}",
+        f"- Tests ran: {tests.get('ran', False)}",
+        f"- Subagent findings: {len(findings)}",
+        "",
+        "## Findings",
+        "",
+    ]
+    if findings:
+        for finding in findings:
+            lines.append(
+                f"- **{finding.get('severity', 'low')}** `{finding.get('path', '')}`: "
+                f"{finding.get('message', finding.get('title', 'finding'))}"
+            )
+    else:
+        lines.append("- No high-confidence findings.")
+    lines.extend(
+        [
+            "",
+            "## Next Actions",
+            "",
+            "- Add targeted tests around hotspot files.",
+            "- Review static-scan findings before merging changes.",
+            "- Re-run RepoAgent after addressing the top findings.",
+        ]
+    )
+    return {"markdown": "\n".join(lines) + "\n", "findings": findings}
+
+
+def emit_artifact(ctx: ToolContext) -> dict[str, object]:
+    return {"name": ctx.args.get("name", "artifact"), "data": ctx.args.get("data", {})}
