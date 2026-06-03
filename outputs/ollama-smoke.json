@@ -1,5 +1,5 @@
 ﻿{
   "arguments": {},
   "name": "code.api_surface",
-  "reason": "This tool can provide a list of public classes and functions in the repository, which is crucial for understanding the structure and potential issues."
+  "reason": "To understand the public interface of the repository, which is essential for identifying potential areas that might be affected by test repairs."
 }

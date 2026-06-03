@@ -44,21 +44,34 @@ def register(registry: ToolRegistry) -> None:
 
 def run_tests(ctx: ToolContext) -> dict[str, object]:
     args = list(ctx.args.get("args", []))
+    timeout_seconds = int(ctx.args.get("timeout_seconds", 60))
     test_files = [path for path in text_files(ctx.root) if path.name.startswith("test_")]
     if not test_files:
         return {"ran": False, "reason": "no tests discovered", "returncode": None}
-    proc = subprocess.run(
-        ["python", "-m", "pytest", *args],
-        cwd=ctx.root,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=20,
-    )
+    try:
+        proc = subprocess.run(
+            ["python", "-m", "pytest", *args],
+            cwd=ctx.root,
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "ran": True,
+            "returncode": -1,
+            "timeout": True,
+            "timeout_seconds": timeout_seconds,
+            "stdout_tail": (exc.stdout or "")[-4000:] if isinstance(exc.stdout, str) else "",
+            "stderr_tail": (exc.stderr or "")[-2000:] if isinstance(exc.stderr, str) else "",
+        }
     return {
         "ran": True,
         "returncode": proc.returncode,
+        "timeout": False,
+        "timeout_seconds": timeout_seconds,
         "stdout_tail": proc.stdout[-4000:],
         "stderr_tail": proc.stderr[-2000:],
     }

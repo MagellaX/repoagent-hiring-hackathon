@@ -13,6 +13,7 @@ from repoagent.eval import (
     evaluate_repair_suite,
     prepare_repair_repo,
     prepare_sample_repo,
+    REPAIR_SCENARIOS,
     result_to_json,
     run_agent,
     run_repair_agent,
@@ -90,6 +91,29 @@ def main(argv: list[str] | None = None) -> int:
         if args.planner == "ollama":
             if args.trace.exists():
                 args.trace.unlink()
+            scenario = REPAIR_SCENARIOS[args.scenario]
+            focus_tool_names = (
+                "plan.create",
+                "repo.detect",
+                "repo.test_discovery",
+                "fs.tree",
+                "fs.read_many",
+                "fs.read_text",
+                "code.api_surface",
+                "code.extract_symbols",
+                "code.find_todos",
+                "quality.run_lint_python",
+                "quality.run_tests",
+                "subagent.code_review",
+                "patch.snapshot_file",
+                "patch.replace_function_body",
+                "patch.validate_no_marker",
+                "patch.rollback_if_regressed",
+                "patch.diff_file",
+                "patch.summarize_change",
+                "report.build_repair",
+                "report.write_markdown",
+            )
             runtime = AgentRuntime(
                 root=args.target,
                 registry=build_registry(),
@@ -97,6 +121,11 @@ def main(argv: list[str] | None = None) -> int:
                     model=args.model,
                     base_url=args.base_url,
                     timeout_seconds=args.timeout,
+                    focus_tool_names=focus_tool_names,
+                    repair_target_file=scenario.target_file,
+                    repair_target_function=scenario.target_function,
+                    repair_replacement_body=scenario.replacement_body,
+                    repair_removed_marker=scenario.removed_marker,
                 ),
                 config=AgentConfig(
                     max_steps=args.max_steps,

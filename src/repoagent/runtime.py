@@ -72,8 +72,8 @@ class AgentRuntime:
             result = self._execute(state, call)
             state.total_steps += 1
             state.observations.append(Observation(call=call, result=result, step=state.total_steps))
-            state.result_ids_by_tool.setdefault(result.tool_name, []).append(result.result_id)
             if result.ok:
+                state.result_ids_by_tool.setdefault(result.tool_name, []).append(result.result_id)
                 self.artifacts.put(result.result_id, result.output)
                 state.outputs_by_result_id[result.result_id] = result.output
             self._compact_if_needed(state)

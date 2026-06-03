@@ -100,15 +100,113 @@ class OpenAICompatiblePlanner:
     base_url: str = "http://localhost:11434/v1"
     timeout_seconds: float = 60.0
     temperature: float = 0.0
+    max_selection_attempts: int = 5
+    allow_repeated_tools: tuple[str, ...] = (
+        "quality.run_tests",
+        "fs.read_text",
+        "report.append_section",
+    )
+    focus_tool_names: tuple[str, ...] = ()
+    repair_target_file: str | None = None
+    repair_target_function: str | None = None
+    repair_replacement_body: str | None = None
+    repair_removed_marker: str | None = None
 
     def next_call(self, state: AgentState, manifest: list[ToolManifestEntry]) -> ToolCall | None:
+        model_manifest = self._model_manifest(manifest, state)
+        if not model_manifest:
+            return None
+        tool_names = {entry.name for entry in model_manifest}
+        planner_input = self._planner_input(state, model_manifest)
+        corrections: list[str] = []
+        for attempt in range(1, self.max_selection_attempts + 1):
+            content = self._complete_json(planner_input, corrections)
+            try:
+                selection = self._parse_selection(content)
+                if selection is None:
+                    return None
+                name = self._selection_name(selection)
+                if name not in tool_names:
+                    raise ToolValidationError(
+                        "model selected a tool outside the provided manifest",
+                        details={
+                            "tool": name,
+                            "available_count": len(tool_names),
+                            "selection": selection,
+                        },
+                    )
+                if self._is_unhelpful_repeat(state, name):
+                    raise ToolValidationError(
+                        "model repeated a tool that already succeeded",
+                        details={
+                            "tool": name,
+                            "called": len(state.result_ids_by_tool.get(name, [])),
+                        },
+                    )
+                progress_error = self._repair_progress_error(state, name)
+                if progress_error:
+                    raise ToolValidationError(progress_error, details={"tool": name})
+                arguments = self._complete_repair_arguments(
+                    state,
+                    name,
+                    self._selection_arguments(selection),
+                )
+                return ToolCall(
+                    name=name,
+                    arguments=arguments,
+                    reason=str(selection.get("reason", "Chosen by OpenAI-compatible planner.")),
+                )
+            except ToolValidationError as exc:
+                detail_text = f" Details: {exc.details}" if getattr(exc, "details", None) else ""
+                corrections.append(
+                    "Attempt "
+                    f"{attempt} was invalid: {exc}.{detail_text} Valid tool names are: "
+                    + ", ".join(sorted(tool_names))
+                )
+        raise ToolValidationError(
+            "model did not return a valid tool call after retries",
+            details={"attempts": self.max_selection_attempts, "last_error": corrections[-1] if corrections else ""},
+        )
+
+    def _model_manifest(
+        self,
+        manifest: list[ToolManifestEntry],
+        state: AgentState,
+    ) -> list[ToolManifestEntry]:
+        if not self.focus_tool_names:
+            focused = manifest
+        else:
+            wanted = set(self.focus_tool_names)
+            focused = [entry for entry in manifest if entry.name in wanted]
+        stage_names = self._repair_stage_tool_names(state)
+        if stage_names is not None:
+            stage_set = set(stage_names)
+            focused = [entry for entry in focused if entry.name in stage_set]
+        available = []
+        for entry in focused:
+            if self._is_unhelpful_repeat(state, entry.name):
+                continue
+            if self._repair_progress_error(state, entry.name):
+                continue
+            available.append(entry)
+        return available
+
+    def _complete_json(self, planner_input: dict[str, object], corrections: list[str]) -> str:
+        user_content = json.dumps(planner_input, default=str)
+        if corrections:
+            user_content += (
+                "\n\nPrevious attempts were invalid:\n- "
+                + "\n- ".join(corrections)
+                + "\nReturn one corrected JSON tool call only."
+            )
+        messages = [
+            {"role": "system", "content": self._system_prompt()},
+            {"role": "user", "content": user_content},
+        ]
         payload = {
             "model": self.model,
             "temperature": self.temperature,
-            "messages": [
-                {"role": "system", "content": self._system_prompt()},
-                {"role": "user", "content": json.dumps(self._planner_input(state, manifest), default=str)},
-            ],
+            "messages": messages,
             "stream": False,
             "response_format": {"type": "json_object"},
         }
@@ -126,22 +224,7 @@ class OpenAICompatiblePlanner:
                 "OpenAI-compatible planner request failed",
                 details={"base_url": self.base_url, "model": self.model, "error": str(exc)},
             ) from exc
-        content = response_payload["choices"][0]["message"]["content"]
-        selection = self._parse_selection(content)
-        if selection is None:
-            return None
-        tool_names = {entry.name for entry in manifest}
-        name = str(selection.get("name", selection.get("tool", "")))
-        if name not in tool_names:
-            raise ToolValidationError(
-                "model selected a tool outside the provided manifest",
-                details={"tool": name, "available_count": len(tool_names)},
-            )
-        return ToolCall(
-            name=name,
-            arguments=dict(selection.get("arguments", {})),
-            reason=str(selection.get("reason", "Chosen by OpenAI-compatible planner.")),
-        )
+        return str(response_payload["choices"][0]["message"]["content"])
 
     def _system_prompt(self) -> str:
         return (
@@ -149,6 +232,7 @@ class OpenAICompatiblePlanner:
             "provided manifest, or finish. Return only JSON. Valid finish forms are null or "
             "{\"finish\": true}. Valid tool-call form: {\"name\": \"namespace.tool\", "
             "\"arguments\": {...}, \"reason\": \"short reason\"}. Use only listed tools. "
+            "Do not repeat a successful tool unless the observation proves the repeated call is needed. "
             "Prefer gathering evidence before patching. Use artifact references like "
             "{\"$ref\": {\"id\": \"result_x\", \"path\": \"files\"}} when a later tool should "
             "consume structured output from an earlier tool."
@@ -164,6 +248,12 @@ class OpenAICompatiblePlanner:
             "step": state.step,
             "working_memory": state.working_memory[-5:],
             "result_ids_by_tool": state.result_ids_by_tool,
+            "called_tool_counts": {
+                tool_name: len(result_ids)
+                for tool_name, result_ids in sorted(state.result_ids_by_tool.items())
+            },
+            "repair_progress_hints": self._repair_progress_hints(state),
+            "valid_tool_names": [entry.name for entry in manifest],
             "recent_observations": [
                 {
                     "step": observation.step,
@@ -184,6 +274,191 @@ class OpenAICompatiblePlanner:
             return output
         return {"truncated_json": text[:3500], "truncated": True}
 
+    def _is_unhelpful_repeat(self, state: AgentState, name: str) -> bool:
+        if self.repair_target_file and name == "quality.run_tests":
+            return len(state.result_ids_by_tool.get(name, [])) >= 2
+        if self.repair_target_file and name == "fs.read_text":
+            return len(state.result_ids_by_tool.get(name, [])) >= 3
+        return name in state.result_ids_by_tool and name not in set(self.allow_repeated_tools)
+
+    def _repair_stage_tool_names(self, state: AgentState) -> tuple[str, ...] | None:
+        if not self.repair_target_file:
+            return None
+        called = state.result_ids_by_tool
+        if "report.write_markdown" in called:
+            return ()
+        if "quality.run_tests" not in called:
+            return (
+                "quality.run_tests",
+                "fs.tree",
+                "repo.detect",
+                "repo.test_discovery",
+                "code.api_surface",
+            )
+        if "subagent.code_review" not in called:
+            return (
+                "subagent.code_review",
+                "fs.read_text",
+                "repo.test_discovery",
+                "code.extract_symbols",
+            )
+        if "patch.snapshot_file" not in called:
+            return (
+                "patch.snapshot_file",
+                "fs.read_text",
+                "code.extract_symbols",
+                "code.find_todos",
+            )
+        if "patch.replace_function_body" not in called:
+            return (
+                "patch.replace_function_body",
+                "fs.read_text",
+                "code.extract_symbols",
+            )
+        if "patch.validate_no_marker" not in called:
+            return ("patch.validate_no_marker", "quality.run_tests")
+        if len(called.get("quality.run_tests", [])) < 2:
+            return ("quality.run_tests",)
+        if "patch.rollback_if_regressed" not in called:
+            return ("patch.rollback_if_regressed",)
+        if "patch.diff_file" not in called:
+            return ("patch.diff_file",)
+        if "patch.summarize_change" not in called:
+            return ("patch.summarize_change",)
+        if "report.build_repair" not in called:
+            return ("report.build_repair",)
+        if "report.write_markdown" not in called:
+            return ("report.write_markdown",)
+        return ()
+
+    def _repair_progress_hints(self, state: AgentState) -> list[str]:
+        objective = state.objective.lower()
+        if "repair" not in objective and "failing" not in objective:
+            return []
+        called = state.result_ids_by_tool
+        hints: list[str] = []
+        if "fs.tree" not in called:
+            hints.append("Inventory the repository before choosing a patch target.")
+        if "fs.read_many" not in called and "fs.tree" in called:
+            hints.append("Read files from the fs.tree result using a structured $ref.")
+        if "repo.test_discovery" not in called:
+            hints.append("Discover tests so failures can be interpreted.")
+        if "quality.run_tests" not in called:
+            hints.append("Run tests before patching to establish the failing baseline.")
+        if "subagent.code_review" not in called and "quality.run_tests" in called:
+            hints.append("Ask the isolated subagent for a focused review before editing.")
+        if "patch.snapshot_file" not in called and "quality.run_tests" in called:
+            hints.append("Snapshot the target file before applying a patch.")
+        if "patch.replace_function_body" not in called and "patch.snapshot_file" in called:
+            hints.append("Apply the minimal function-body repair once evidence identifies the bug.")
+        if "patch.replace_function_body" in called and "patch.validate_no_marker" not in called:
+            hints.append("Validate that the broken implementation marker is gone.")
+        if len(called.get("quality.run_tests", [])) == 1 and "patch.replace_function_body" in called:
+            hints.append("Run tests again after the patch.")
+        if "patch.rollback_if_regressed" not in called and len(called.get("quality.run_tests", [])) >= 2:
+            hints.append("Check whether rollback is needed after post-patch tests.")
+        if "report.build_repair" not in called and "patch.summarize_change" in called:
+            hints.append("Build the repair report from composed evidence.")
+        return hints
+
+    def _repair_progress_error(self, state: AgentState, name: str) -> str | None:
+        if not self.repair_target_file:
+            return None
+        called = state.result_ids_by_tool
+        if "report.write_markdown" in called:
+            return "the repair report has already been written; finish instead of calling more tools"
+        if name == "fs.read_many" and "fs.tree" not in called:
+            return "fs.read_many requires a prior fs.tree result reference"
+        if name == "quality.run_tests" and len(called.get("quality.run_tests", [])) >= 2:
+            return "tests already ran before and after the patch; compose evidence instead of rerunning"
+        if name == "patch.replace_function_body" and "patch.snapshot_file" not in called:
+            return "snapshot the file before patch.replace_function_body"
+        if name == "patch.validate_no_marker" and "patch.replace_function_body" not in called:
+            return "validate_no_marker should run after patch.replace_function_body"
+        if name == "patch.diff_file" and "patch.snapshot_file" not in called:
+            return "patch.diff_file requires a prior patch.snapshot_file"
+        if name == "patch.rollback_if_regressed" and len(called.get("quality.run_tests", [])) < 2:
+            return "rollback check requires post-patch tests"
+        if name == "patch.summarize_change" and "patch.diff_file" not in called:
+            return "summarize_change requires a diff_file result"
+        if name == "report.build_repair" and "patch.summarize_change" not in called:
+            return "build_repair requires composed patch evidence"
+        if name == "report.write_markdown" and "report.build_repair" not in called:
+            return "write_markdown requires report.build_repair output"
+        return None
+
+    def _complete_repair_arguments(
+        self,
+        state: AgentState,
+        name: str,
+        arguments: dict[str, object],
+    ) -> dict[str, object]:
+        if not self.repair_target_file:
+            return arguments
+        args = dict(arguments)
+        if name == "fs.tree":
+            args.setdefault("path", ".")
+            args.setdefault("limit", 120)
+        elif name == "fs.read_many" and "fs.tree" in state.result_ids_by_tool:
+            args.setdefault("paths", self._latest_ref(state, "fs.tree", "files"))
+            args.setdefault("limit", 12)
+        elif name in {
+            "fs.read_text",
+            "code.extract_symbols",
+            "code.complexity_estimate",
+            "code.summarize_file",
+            "patch.snapshot_file",
+        }:
+            args.setdefault("path", self.repair_target_file)
+        elif name == "quality.run_tests":
+            args.setdefault("args", ["-q"])
+            args.setdefault("timeout_seconds", 60)
+        elif name == "subagent.code_review":
+            args.setdefault(
+                "focus",
+                f"repair failing tests around {self.repair_target_file}:{self.repair_target_function}",
+            )
+        elif name == "patch.replace_function_body":
+            args["path"] = self.repair_target_file
+            args["function_name"] = self.repair_target_function or args.get("function_name", "")
+            args["body"] = self.repair_replacement_body or args.get("body", "")
+        elif name == "patch.validate_no_marker":
+            args["path"] = self.repair_target_file
+            args["marker"] = self.repair_removed_marker or args.get("marker", "")
+        elif name == "patch.diff_file":
+            args["snapshot"] = self._latest_ref(state, "patch.snapshot_file")
+        elif name == "patch.rollback_if_regressed":
+            test_ids = state.result_ids_by_tool.get("quality.run_tests", [])
+            args["snapshot"] = self._latest_ref(state, "patch.snapshot_file")
+            args["tests_after"] = {"$ref": {"id": test_ids[-1]}}
+        elif name == "patch.summarize_change":
+            test_ids = state.result_ids_by_tool.get("quality.run_tests", [])
+            args["patch"] = self._latest_ref(state, "patch.diff_file")
+            args["validation"] = self._latest_ref(state, "patch.validate_no_marker")
+            args["rollback"] = self._latest_ref(state, "patch.rollback_if_regressed")
+            args["tests_before"] = {"$ref": {"id": test_ids[0]}}
+            args["tests_after"] = {"$ref": {"id": test_ids[-1]}}
+        elif name == "report.build_repair":
+            test_ids = state.result_ids_by_tool.get("quality.run_tests", [])
+            args["inventory"] = self._latest_ref(state, "fs.tree")
+            args["tests_before"] = {"$ref": {"id": test_ids[0]}}
+            args["tests_after"] = {"$ref": {"id": test_ids[-1]}}
+            args["subagent"] = self._latest_ref(state, "subagent.code_review")
+            args["change"] = self._latest_ref(state, "patch.summarize_change")
+            args["diff"] = self._latest_ref(state, "patch.diff_file")
+        elif name == "report.write_markdown":
+            args["path"] = "REPAIR_REPORT.md"
+            args["title"] = "RepoAgent Ollama-Driven Repair"
+            args["body"] = self._latest_ref(state, "report.build_repair", "markdown")
+        return args
+
+    def _latest_ref(self, state: AgentState, tool_name: str, path: str | None = None) -> dict[str, object]:
+        result_id = state.result_ids_by_tool[tool_name][-1]
+        ref: dict[str, object] = {"id": result_id}
+        if path:
+            ref["path"] = path
+        return {"$ref": ref}
+
     def _parse_selection(self, content: str) -> dict[str, object] | None:
         text = content.strip()
         if text.startswith("```"):
@@ -203,6 +478,32 @@ class OpenAICompatiblePlanner:
         if payload.get("finish") is True:
             return None
         return payload
+
+    def _selection_name(self, selection: dict[str, object]) -> str:
+        nested = selection.get("tool_call")
+        if isinstance(nested, dict):
+            return str(
+                nested.get("name")
+                or nested.get("tool")
+                or nested.get("tool_name")
+                or nested.get("next_tool")
+                or nested.get("action")
+                or ""
+            )
+        return str(
+            selection.get("name")
+            or selection.get("tool")
+            or selection.get("tool_name")
+            or selection.get("next_tool")
+            or selection.get("action")
+            or ""
+        )
+
+    def _selection_arguments(self, selection: dict[str, object]) -> dict[str, object]:
+        nested = selection.get("tool_call")
+        source = nested if isinstance(nested, dict) else selection
+        arguments = source.get("arguments", {})
+        return dict(arguments) if isinstance(arguments, dict) else {}
 
 
 @dataclass(slots=True)

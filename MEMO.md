@@ -26,7 +26,9 @@ repositories, richer static analysis, and general multi-file repair. The CLI use
 deterministic planners so the evaluation is reproducible without credentials, but I included a
 command-backed JSON planner and an OpenAI-compatible planner that can hand the same manifest and
 compacted state to an external/local model process and accept the selected tool call through the same
-runtime boundary.
+runtime boundary. I verified that path with Ollama and `qwen2.5-coder:7b`: the local model selected
+tools for a complete slug repair run, while the runtime enforced valid actions, loop rejection, and
+evidence composition.
 
 ## With More Time
 
