@@ -24,8 +24,9 @@ structured outputs in an evidence map for later verification.
 I cut hosted-provider integration, distributed execution, container sandboxing for untrusted
 repositories, richer static analysis, and general multi-file repair. The CLI uses
 deterministic planners so the evaluation is reproducible without credentials, but I included a
-command-backed JSON planner that can hand the same manifest and compacted state to an external model
-process and accept the selected tool call through the same runtime boundary.
+command-backed JSON planner and an OpenAI-compatible planner that can hand the same manifest and
+compacted state to an external/local model process and accept the selected tool call through the same
+runtime boundary.
 
 ## With More Time
 

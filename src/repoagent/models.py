@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Protocol
 
@@ -82,6 +85,124 @@ class CommandJsonPlanner:
             arguments=dict(payload.get("arguments", {})),
             reason=str(payload.get("reason", "Chosen by command-backed model planner.")),
         )
+
+
+@dataclass(slots=True)
+class OpenAICompatiblePlanner:
+    """Planner backed by a local or hosted OpenAI-compatible chat completions API.
+
+    Ollama exposes this API at `http://localhost:11434/v1/chat/completions`, so the same adapter
+    works for local models and for any compatible server. It intentionally returns plain ToolCall
+    objects; retries, traces, references, and execution remain owned by AgentRuntime.
+    """
+
+    model: str = "qwen2.5-coder:7b"
+    base_url: str = "http://localhost:11434/v1"
+    timeout_seconds: float = 60.0
+    temperature: float = 0.0
+
+    def next_call(self, state: AgentState, manifest: list[ToolManifestEntry]) -> ToolCall | None:
+        payload = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "messages": [
+                {"role": "system", "content": self._system_prompt()},
+                {"role": "user", "content": json.dumps(self._planner_input(state, manifest), default=str)},
+            ],
+            "stream": False,
+            "response_format": {"type": "json_object"},
+        }
+        request = urllib.request.Request(
+            f"{self.base_url.rstrip('/')}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                response_payload = json.loads(response.read().decode("utf-8"))
+        except (TimeoutError, urllib.error.URLError) as exc:
+            raise ToolExecutionError(
+                "OpenAI-compatible planner request failed",
+                details={"base_url": self.base_url, "model": self.model, "error": str(exc)},
+            ) from exc
+        content = response_payload["choices"][0]["message"]["content"]
+        selection = self._parse_selection(content)
+        if selection is None:
+            return None
+        tool_names = {entry.name for entry in manifest}
+        name = str(selection.get("name", selection.get("tool", "")))
+        if name not in tool_names:
+            raise ToolValidationError(
+                "model selected a tool outside the provided manifest",
+                details={"tool": name, "available_count": len(tool_names)},
+            )
+        return ToolCall(
+            name=name,
+            arguments=dict(selection.get("arguments", {})),
+            reason=str(selection.get("reason", "Chosen by OpenAI-compatible planner.")),
+        )
+
+    def _system_prompt(self) -> str:
+        return (
+            "You are RepoAgent's tool-selection model. Choose exactly one next tool call from the "
+            "provided manifest, or finish. Return only JSON. Valid finish forms are null or "
+            "{\"finish\": true}. Valid tool-call form: {\"name\": \"namespace.tool\", "
+            "\"arguments\": {...}, \"reason\": \"short reason\"}. Use only listed tools. "
+            "Prefer gathering evidence before patching. Use artifact references like "
+            "{\"$ref\": {\"id\": \"result_x\", \"path\": \"files\"}} when a later tool should "
+            "consume structured output from an earlier tool."
+        )
+
+    def _planner_input(
+        self,
+        state: AgentState,
+        manifest: list[ToolManifestEntry],
+    ) -> dict[str, object]:
+        return {
+            "objective": state.objective,
+            "step": state.step,
+            "working_memory": state.working_memory[-5:],
+            "result_ids_by_tool": state.result_ids_by_tool,
+            "recent_observations": [
+                {
+                    "step": observation.step,
+                    "tool": observation.call.name,
+                    "reason": observation.call.reason,
+                    "ok": observation.result.ok,
+                    "result_id": observation.result.result_id,
+                    "output": self._trim_output(observation.result.output),
+                }
+                for observation in state.observations[-6:]
+            ],
+            "tools": [asdict(entry) for entry in manifest],
+        }
+
+    def _trim_output(self, output: dict[str, object]) -> dict[str, object]:
+        text = json.dumps(output, default=str)
+        if len(text) <= 3500:
+            return output
+        return {"truncated_json": text[:3500], "truncated": True}
+
+    def _parse_selection(self, content: str) -> dict[str, object] | None:
+        text = content.strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?", "", text).strip()
+            text = re.sub(r"```$", "", text).strip()
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            match = re.search(r"(\{.*\})", text, flags=re.DOTALL)
+            if not match:
+                raise ToolValidationError("model did not return parseable JSON", details={"content": content})
+            payload = json.loads(match.group(1))
+        if payload is None:
+            return None
+        if not isinstance(payload, dict):
+            raise ToolValidationError("model planner JSON must be an object or null")
+        if payload.get("finish") is True:
+            return None
+        return payload
 
 
 @dataclass(slots=True)

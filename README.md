@@ -22,6 +22,21 @@ python -m repoagent.cli eval-repair --output outputs/repair-eval-report.md
 python -m repoagent.cli eval-repair-suite --output outputs/repair-suite-report.md
 ```
 
+## Local Model Demo
+
+RepoAgent can use any OpenAI-compatible chat completions server for live tool selection. With
+Ollama:
+
+```powershell
+ollama pull qwen2.5-coder:1.5b
+python -m repoagent.cli ollama-smoke --model qwen2.5-coder:1.5b --timeout 180
+```
+
+The deterministic planners remain the recommended path for reproducible evaluation; the Ollama path
+demonstrates that the same runtime can hand the registry manifest and compacted state to a real model.
+Full local-model repair runs are available with `repair-demo --planner ollama`, but the benchmark
+evals intentionally use deterministic planners so results are repeatable.
+
 ## What To Inspect
 
 - `src/repoagent/runtime.py` contains the autonomous loop, context compaction, retries, rate
@@ -33,7 +48,8 @@ python -m repoagent.cli eval-repair-suite --output outputs/repair-suite-report.m
 - `src/repoagent/tools/subagent.py` creates a separate runtime with an isolated state and scoped
   read-only registry.
 - `src/repoagent/models.py` contains both the repository review planner and the autonomous repair
-  planner used by the benchmark, plus a command-backed JSON planner for external model control.
+  planner used by the benchmark, plus command-backed and OpenAI-compatible planners for external
+  model control.
 - `tests/test_integration_long_horizon.py` verifies a single session crossing more than 20 tool
   calls, plus a multi-case before/after repair benchmark.
 - `MEMO.md` is the required one-page memo.
