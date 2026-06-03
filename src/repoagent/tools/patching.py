@@ -38,6 +38,7 @@ def register(registry: ToolRegistry) -> None:
     add("replace_function_body", "Replace a Python function body using indentation-aware parsing.", replace_function_body)
     add("diff_file", "Return current file diff against a prior snapshot.", diff_file)
     add("validate_no_marker", "Validate that a file no longer contains a forbidden marker.", validate_no_marker)
+    add("rollback_if_regressed", "Restore a snapshot automatically when post-patch tests fail.", rollback_if_regressed)
     add("restore_snapshot", "Restore a file from a prior snapshot artifact.", restore_snapshot)
     add("summarize_change", "Summarize patch, validation, and test evidence.", summarize_change)
 
@@ -162,6 +163,28 @@ def validate_no_marker(ctx: ToolContext) -> dict[str, object]:
     }
 
 
+def rollback_if_regressed(ctx: ToolContext) -> dict[str, object]:
+    snapshot = dict(ctx.args["snapshot"])
+    tests_after = dict(ctx.args.get("tests_after", {}))
+    path = ctx.path(str(snapshot["path"]))
+    returncode = tests_after.get("returncode")
+    if returncode == 0:
+        return {
+            "path": relpath(ctx.root, path),
+            "restored": False,
+            "reason": "post-patch tests passed",
+            "tests_after": returncode,
+        }
+    path.write_text(str(snapshot["text"]), encoding="utf-8")
+    return {
+        "path": relpath(ctx.root, path),
+        "restored": True,
+        "reason": "post-patch tests failed; restored snapshot",
+        "tests_after": returncode,
+        "sha256": sha256_file(path),
+    }
+
+
 def restore_snapshot(ctx: ToolContext) -> dict[str, object]:
     snapshot = dict(ctx.args["snapshot"])
     path = ctx.path(str(snapshot["path"]))
@@ -172,20 +195,25 @@ def restore_snapshot(ctx: ToolContext) -> dict[str, object]:
 def summarize_change(ctx: ToolContext) -> dict[str, object]:
     patch = dict(ctx.args.get("patch", {}))
     validation = dict(ctx.args.get("validation", {}))
+    rollback = dict(ctx.args.get("rollback", {}))
     tests_before = dict(ctx.args.get("tests_before", {}))
     tests_after = dict(ctx.args.get("tests_after", {}))
-    outcome = (
-        "repaired"
-        if tests_before.get("returncode") not in (0, None)
+    if rollback.get("restored"):
+        outcome = "rolled_back"
+    elif (
+        tests_before.get("returncode") not in (0, None)
         and tests_after.get("returncode") == 0
         and validation.get("ok", True)
-        else "changed"
-    )
+    ):
+        outcome = "repaired"
+    else:
+        outcome = "changed"
     evidence = {
         "patch_path": patch.get("path"),
         "validation_ok": validation.get("ok"),
         "tests_before": tests_before.get("returncode"),
         "tests_after": tests_after.get("returncode"),
+        "rollback_restored": rollback.get("restored", False),
         "changed": bool(patch.get("diff")),
     }
     return {

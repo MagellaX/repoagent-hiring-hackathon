@@ -19,6 +19,7 @@ python -m repoagent.cli demo --target work/demo-target --trace outputs/demo-trac
 python -m repoagent.cli repair-demo --target work/repair-target --trace outputs/repair-trace.jsonl --report outputs/repair-report.md
 python -m repoagent.cli eval --output outputs/eval-report.md
 python -m repoagent.cli eval-repair --output outputs/repair-eval-report.md
+python -m repoagent.cli eval-repair-suite --output outputs/repair-suite-report.md
 ```
 
 ## What To Inspect
@@ -34,5 +35,5 @@ python -m repoagent.cli eval-repair --output outputs/repair-eval-report.md
 - `src/repoagent/models.py` contains both the repository review planner and the autonomous repair
   planner used by the benchmark, plus a command-backed JSON planner for external model control.
 - `tests/test_integration_long_horizon.py` verifies a single session crossing more than 20 tool
-  calls, plus a before/after repair benchmark.
+  calls, plus a multi-case before/after repair benchmark.
 - `MEMO.md` is the required one-page memo.

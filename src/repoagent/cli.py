@@ -9,6 +9,7 @@ from pathlib import Path
 from repoagent.eval import (
     evaluate,
     evaluate_repair,
+    evaluate_repair_suite,
     prepare_repair_repo,
     prepare_sample_repo,
     result_to_json,
@@ -34,6 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     repair_parser.add_argument("--target", type=Path, default=Path("work/repair-target"))
     repair_parser.add_argument("--trace", type=Path, default=Path("outputs/repair-trace.jsonl"))
     repair_parser.add_argument("--report", type=Path, default=Path("outputs/repair-report.md"))
+    repair_parser.add_argument("--scenario", default="slugify")
 
     eval_parser = subparsers.add_parser("eval", help="Run the evaluation harness.")
     eval_parser.add_argument("--target", type=Path, default=Path("work/eval-target"))
@@ -44,6 +46,12 @@ def main(argv: list[str] | None = None) -> int:
     repair_eval_parser.add_argument("--target", type=Path, default=Path("work/repair-eval-target"))
     repair_eval_parser.add_argument("--output", type=Path, default=Path("outputs/repair-eval-report.md"))
     repair_eval_parser.add_argument("--trace", type=Path, default=Path("outputs/repair-eval-trace.jsonl"))
+    repair_eval_parser.add_argument("--scenario", default="slugify")
+
+    repair_suite_parser = subparsers.add_parser("eval-repair-suite", help="Run all repair benchmarks.")
+    repair_suite_parser.add_argument("--target-root", type=Path, default=Path("work/repair-suite"))
+    repair_suite_parser.add_argument("--output", type=Path, default=Path("outputs/repair-suite-report.md"))
+    repair_suite_parser.add_argument("--trace-dir", type=Path, default=Path("outputs"))
 
     args = parser.parse_args(argv)
     if args.command == "inventory":
@@ -63,8 +71,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"status={state.status} steps={state.total_steps} trace={args.trace} report={args.report}")
         return 0 if state.status == "complete" else 1
     if args.command == "repair-demo":
-        prepare_repair_repo(args.target)
-        state = run_repair_agent(args.target, args.trace)
+        prepare_repair_repo(args.target, args.scenario)
+        state = run_repair_agent(args.target, args.trace, scenario_name=args.scenario)
         generated = args.target / "REPAIR_REPORT.md"
         args.report.parent.mkdir(parents=True, exist_ok=True)
         if generated.exists():
@@ -76,7 +84,11 @@ def main(argv: list[str] | None = None) -> int:
         print(result_to_json(result))
         return 0 if result.passed else 1
     if args.command == "eval-repair":
-        result = evaluate_repair(args.target, args.output, args.trace)
+        result = evaluate_repair(args.target, args.output, args.trace, scenario_name=args.scenario)
+        print(result_to_json(result))
+        return 0 if result.passed else 1
+    if args.command == "eval-repair-suite":
+        result = evaluate_repair_suite(args.target_root, args.output, args.trace_dir)
         print(result_to_json(result))
         return 0 if result.passed else 1
     return 2

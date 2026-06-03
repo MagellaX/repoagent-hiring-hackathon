@@ -299,6 +299,14 @@ class RepoRepairPlanner:
     report_path: str = "REPAIR_REPORT.md"
     target_file: str = "slugify.py"
     target_function: str = "normalize_slug"
+    replacement_body: str = "\n".join(
+        [
+            "value = text.strip().lower()",
+            "value = re.sub(r\"[^a-z0-9]+\", \"-\", value)",
+            "return value.strip(\"-\")",
+        ]
+    )
+    removed_marker: str = "return text.strip().lower()"
 
     def next_call(self, state: AgentState, manifest: list[ToolManifestEntry]) -> ToolCall | None:
         sequence = [
@@ -323,6 +331,7 @@ class RepoRepairPlanner:
             self._replace_function,
             self._validate_marker_removed,
             self._tests_after,
+            self._rollback_if_regressed,
             self._diff_file,
             self._summarize_change,
             self._build_repair_report,
@@ -408,13 +417,7 @@ class RepoRepairPlanner:
             {
                 "path": self.target_file,
                 "function_name": self.target_function,
-                "body": "\n".join(
-                    [
-                        "value = text.strip().lower()",
-                        "value = re.sub(r\"[^a-z0-9]+\", \"-\", value)",
-                        "return value.strip(\"-\")",
-                    ]
-                ),
+                "body": self.replacement_body,
             },
             "Apply minimal function-body repair.",
         )
@@ -422,12 +425,23 @@ class RepoRepairPlanner:
     def _validate_marker_removed(self, state: AgentState) -> ToolCall:
         return ToolCall(
             "patch.validate_no_marker",
-            {"path": self.target_file, "marker": "return text.strip().lower()"},
+            {"path": self.target_file, "marker": self.removed_marker},
             "Validate the broken implementation was removed.",
         )
 
     def _tests_after(self, state: AgentState) -> ToolCall:
         return ToolCall("quality.run_tests", {"args": ["-q"]}, "Prove tests pass after repair.")
+
+    def _rollback_if_regressed(self, state: AgentState) -> ToolCall:
+        test_results = state.result_ids_by_tool["quality.run_tests"]
+        return ToolCall(
+            "patch.rollback_if_regressed",
+            {
+                "snapshot": self._latest_ref(state, "patch.snapshot_file"),
+                "tests_after": {"$ref": {"id": test_results[-1]}},
+            },
+            "Restore snapshot automatically if tests regressed.",
+        )
 
     def _diff_file(self, state: AgentState) -> ToolCall:
         return ToolCall(
@@ -443,6 +457,7 @@ class RepoRepairPlanner:
             {
                 "patch": self._latest_ref(state, "patch.diff_file"),
                 "validation": self._latest_ref(state, "patch.validate_no_marker"),
+                "rollback": self._latest_ref(state, "patch.rollback_if_regressed"),
                 "tests_before": {"$ref": {"id": test_results[0]}},
                 "tests_after": {"$ref": {"id": test_results[-1]}},
             },

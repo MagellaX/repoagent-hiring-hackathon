@@ -6,6 +6,7 @@ import json
 import shutil
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Iterable
 
 from repoagent.models import DeterministicRepoPlanner, RepoRepairPlanner
 from repoagent.observability import JsonlTracer
@@ -32,6 +33,7 @@ class EvalResult:
 @dataclass(slots=True)
 class RepairEvalResult:
     passed: bool
+    scenario: str
     target: str
     trace: str
     report: str
@@ -42,9 +44,171 @@ class RepairEvalResult:
     tests_before_failed: bool
     tests_after_passed: bool
     patch_applied: bool
+    rollback_restored: bool
     subagent_called: bool
     evidence_composed: bool
     failures: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class RepairScenario:
+    name: str
+    description: str
+    target_file: str
+    target_function: str
+    replacement_body: str
+    removed_marker: str
+    files: dict[str, str]
+
+
+@dataclass(slots=True)
+class RepairSuiteResult:
+    passed: bool
+    report: str
+    case_count: int
+    passed_cases: int
+    cases: list[RepairEvalResult]
+    failures: list[str]
+
+
+REPAIR_SCENARIOS: dict[str, RepairScenario] = {
+    "slugify": RepairScenario(
+        name="slugify",
+        description="Normalize text into URL slugs by collapsing punctuation and whitespace.",
+        target_file="slugify.py",
+        target_function="normalize_slug",
+        replacement_body="\n".join(
+            [
+                "value = text.strip().lower()",
+                "value = re.sub(r\"[^a-z0-9]+\", \"-\", value)",
+                "return value.strip(\"-\")",
+            ]
+        ),
+        removed_marker="return text.strip().lower()",
+        files={
+            "slugify.py": "\n".join(
+                [
+                    '"""Slug normalization utilities."""',
+                    "",
+                    "import re",
+                    "",
+                    "",
+                    "def normalize_slug(text: str) -> str:",
+                    "    # TODO: collapse punctuation and whitespace into one separator.",
+                    "    return text.strip().lower()",
+                    "",
+                ]
+            ),
+            "test_slugify.py": "\n".join(
+                [
+                    "from slugify import normalize_slug",
+                    "",
+                    "",
+                    "def test_normalize_slug_replaces_spaces():",
+                    "    assert normalize_slug('Hello World') == 'hello-world'",
+                    "",
+                    "",
+                    "def test_normalize_slug_collapses_punctuation():",
+                    "    assert normalize_slug('  Ship: It!! Now  ') == 'ship-it-now'",
+                    "",
+                ]
+            ),
+        },
+    ),
+    "last-item": RepairScenario(
+        name="last-item",
+        description="Fix an off-by-one sequence helper and define empty-list behavior.",
+        target_file="sequence_tools.py",
+        target_function="last_item",
+        replacement_body="\n".join(
+            [
+                "if not items:",
+                "    raise ValueError(\"items must not be empty\")",
+                "return items[-1]",
+            ]
+        ),
+        removed_marker="return items[len(items)]",
+        files={
+            "sequence_tools.py": "\n".join(
+                [
+                    '"""Sequence helpers."""',
+                    "",
+                    "",
+                    "def last_item(items):",
+                    "    # TODO: this helper breaks on every non-empty list.",
+                    "    return items[len(items)]",
+                    "",
+                ]
+            ),
+            "test_sequence_tools.py": "\n".join(
+                [
+                    "import pytest",
+                    "",
+                    "from sequence_tools import last_item",
+                    "",
+                    "",
+                    "def test_last_item_returns_final_value():",
+                    "    assert last_item([1, 2, 3]) == 3",
+                    "",
+                    "",
+                    "def test_last_item_rejects_empty_list():",
+                    "    with pytest.raises(ValueError):",
+                    "        last_item([])",
+                    "",
+                ]
+            ),
+        },
+    ),
+    "config-bool": RepairScenario(
+        name="config-bool",
+        description="Parse common boolean-like config values instead of using Python truthiness.",
+        target_file="config_flags.py",
+        target_function="feature_enabled",
+        replacement_body="\n".join(
+            [
+                "if value is None:",
+                "    return False",
+                "if isinstance(value, bool):",
+                "    return value",
+                "normalized = str(value).strip().lower()",
+                "return normalized in {\"1\", \"true\", \"yes\", \"on\"}",
+            ]
+        ),
+        removed_marker="return bool(value)",
+        files={
+            "config_flags.py": "\n".join(
+                [
+                    '"""Feature-flag parsing helpers."""',
+                    "",
+                    "",
+                    "def feature_enabled(value) -> bool:",
+                    "    # TODO: string values like 'false' should not be enabled.",
+                    "    return bool(value)",
+                    "",
+                ]
+            ),
+            "test_config_flags.py": "\n".join(
+                [
+                    "from config_flags import feature_enabled",
+                    "",
+                    "",
+                    "def test_false_like_values_are_disabled():",
+                    "    assert feature_enabled('false') is False",
+                    "    assert feature_enabled('0') is False",
+                    "    assert feature_enabled('') is False",
+                    "    assert feature_enabled(None) is False",
+                    "",
+                    "",
+                    "def test_true_like_values_are_enabled():",
+                    "    assert feature_enabled('true') is True",
+                    "    assert feature_enabled('YES') is True",
+                    "    assert feature_enabled(True) is True",
+                    "",
+                ]
+            ),
+        },
+    ),
+}
 
 
 def prepare_sample_repo(target: Path) -> None:
@@ -105,52 +269,25 @@ def prepare_sample_repo(target: Path) -> None:
     )
 
 
-def prepare_repair_repo(target: Path) -> None:
+def prepare_repair_repo(target: Path, scenario_name: str = "slugify") -> RepairScenario:
+    scenario = REPAIR_SCENARIOS[scenario_name]
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True)
     (target / "README.md").write_text(
-        "# Broken Slug Repo\n\nA benchmark fixture for autonomous repair.\n",
+        f"# Broken {scenario.name} Repo\n\n{scenario.description}\n",
         encoding="utf-8",
     )
     (target / "pyproject.toml").write_text(
-        "[project]\nname = \"broken-slug\"\nversion = \"0.1.0\"\n",
+        f"[project]\nname = \"broken-{scenario.name}\"\nversion = \"0.1.0\"\n",
         encoding="utf-8",
     )
     (target / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n", encoding="utf-8")
-    (target / "slugify.py").write_text(
-        "\n".join(
-            [
-                '"""Slug normalization utilities."""',
-                "",
-                "import re",
-                "",
-                "",
-                "def normalize_slug(text: str) -> str:",
-                "    # TODO: collapse punctuation and whitespace into one separator.",
-                "    return text.strip().lower()",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    (target / "test_slugify.py").write_text(
-        "\n".join(
-            [
-                "from slugify import normalize_slug",
-                "",
-                "",
-                "def test_normalize_slug_replaces_spaces():",
-                "    assert normalize_slug('Hello World') == 'hello-world'",
-                "",
-                "",
-                "def test_normalize_slug_collapses_punctuation():",
-                "    assert normalize_slug('  Ship: It!! Now  ') == 'ship-it-now'",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    for relative, text in scenario.files.items():
+        path = target / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return scenario
 
 
 def run_agent(target: Path, trace_path: Path, *, report_name: str = "REPOAGENT_REPORT.md") -> AgentState:
@@ -167,19 +304,32 @@ def run_agent(target: Path, trace_path: Path, *, report_name: str = "REPOAGENT_R
     return runtime.run("Review this repository and produce a risk triage report.")
 
 
-def run_repair_agent(target: Path, trace_path: Path, *, report_name: str = "REPAIR_REPORT.md") -> AgentState:
+def run_repair_agent(
+    target: Path,
+    trace_path: Path,
+    *,
+    report_name: str = "REPAIR_REPORT.md",
+    scenario_name: str = "slugify",
+) -> AgentState:
     if trace_path.exists():
         trace_path.unlink()
     registry = build_registry()
+    scenario = REPAIR_SCENARIOS[scenario_name]
     runtime = AgentRuntime(
         root=target,
         registry=registry,
-        model=RepoRepairPlanner(report_path=report_name),
+        model=RepoRepairPlanner(
+            report_path=report_name,
+            target_file=scenario.target_file,
+            target_function=scenario.target_function,
+            replacement_body=scenario.replacement_body,
+            removed_marker=scenario.removed_marker,
+        ),
         config=AgentConfig(max_steps=34, compact_after=8, candidate_tool_count=90),
         tracer=JsonlTracer(trace_path),
     )
     return runtime.run(
-        "Repair the failing slug normalization tests with a minimal, evidence-backed code change."
+        f"Repair the failing {scenario.name} tests with a minimal, evidence-backed code change."
     )
 
 
@@ -222,19 +372,28 @@ def evaluate(target: Path, output: Path, trace_path: Path | None = None) -> Eval
     )
 
 
-def evaluate_repair(target: Path, output: Path, trace_path: Path | None = None) -> RepairEvalResult:
-    prepare_repair_repo(target)
+def evaluate_repair(
+    target: Path,
+    output: Path,
+    trace_path: Path | None = None,
+    *,
+    scenario_name: str = "slugify",
+) -> RepairEvalResult:
+    scenario = prepare_repair_repo(target, scenario_name)
     trace = trace_path or output.with_suffix(".trace.jsonl")
-    state = run_repair_agent(target, trace)
+    state = run_repair_agent(target, trace, scenario_name=scenario.name)
     registry = build_registry()
     report_path = target / "REPAIR_REPORT.md"
     failures: list[str] = []
     tests_results = state.result_ids_by_tool.get("quality.run_tests", [])
     tests_before = _artifact_or_empty(state, tests_results[0]) if len(tests_results) >= 1 else {}
     tests_after = _artifact_or_empty(state, tests_results[-1]) if len(tests_results) >= 2 else {}
+    rollback_results = state.result_ids_by_tool.get("patch.rollback_if_regressed", [])
+    rollback = _artifact_or_empty(state, rollback_results[-1]) if rollback_results else {}
     tests_before_failed = tests_before.get("returncode") not in (0, None)
     tests_after_passed = tests_after.get("returncode") == 0
     patch_applied = "patch.replace_function_body" in state.result_ids_by_tool
+    rollback_restored = bool(rollback.get("restored"))
     evidence_composed = "patch.summarize_change" in state.result_ids_by_tool
     if state.status != "complete":
         failures.append("repair session did not complete")
@@ -250,8 +409,11 @@ def evaluate_repair(target: Path, output: Path, trace_path: Path | None = None) 
         failures.append("subagent was not called during repair")
     if not evidence_composed:
         failures.append("patch/test evidence was not composed")
-    if "return value.strip(\"-\")" not in (target / "slugify.py").read_text(encoding="utf-8"):
-        failures.append("expected repaired slug implementation was not present")
+    repaired_text = (target / scenario.target_file).read_text(encoding="utf-8")
+    if scenario.removed_marker in repaired_text:
+        failures.append("broken implementation marker remained after repair")
+    if rollback_restored:
+        failures.append("rollback restored snapshot during expected-success repair")
     if not report_path.exists():
         failures.append("repair report was not written")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -261,6 +423,7 @@ def evaluate_repair(target: Path, output: Path, trace_path: Path | None = None) 
     )
     return RepairEvalResult(
         passed=not failures,
+        scenario=scenario.name,
         target=str(target),
         trace=str(trace),
         report=str(output),
@@ -271,8 +434,44 @@ def evaluate_repair(target: Path, output: Path, trace_path: Path | None = None) 
         tests_before_failed=tests_before_failed,
         tests_after_passed=tests_after_passed,
         patch_applied=patch_applied,
+        rollback_restored=rollback_restored,
         subagent_called="subagent.code_review" in state.result_ids_by_tool,
         evidence_composed=evidence_composed,
+        failures=failures,
+    )
+
+
+def evaluate_repair_suite(
+    target_root: Path,
+    output: Path,
+    trace_dir: Path,
+    *,
+    scenario_names: Iterable[str] | None = None,
+) -> RepairSuiteResult:
+    names = list(scenario_names or REPAIR_SCENARIOS)
+    cases: list[RepairEvalResult] = []
+    failures: list[str] = []
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        case_output = output.parent / f"repair-eval-{name}.md"
+        case_trace = trace_dir / f"repair-eval-{name}.jsonl"
+        result = evaluate_repair(
+            target=target_root / name,
+            output=case_output,
+            trace_path=case_trace,
+            scenario_name=name,
+        )
+        cases.append(result)
+        if not result.passed:
+            failures.extend(f"{name}: {failure}" for failure in result.failures)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(_render_repair_suite_markdown(cases, failures), encoding="utf-8")
+    return RepairSuiteResult(
+        passed=not failures,
+        report=str(output),
+        case_count=len(cases),
+        passed_cases=sum(1 for case in cases if case.passed),
+        cases=cases,
         failures=failures,
     )
 
@@ -353,6 +552,39 @@ def _render_repair_eval_markdown(
         lines.extend(f"- {failure}" for failure in failures)
         lines.append("")
     return "\n".join(lines)
+
+
+def _render_repair_suite_markdown(cases: list[RepairEvalResult], failures: list[str]) -> str:
+    status = "PASS" if not failures else "FAIL"
+    lines = [
+        f"# RepoAgent Repair Suite: {status}",
+        "",
+        f"- Cases: `{len(cases)}`",
+        f"- Passed: `{sum(1 for case in cases if case.passed)}`",
+        "",
+        "| Scenario | Steps | Before Failed | After Passed | Patch | Rollback | Subagent |",
+        "| --- | ---: | --- | --- | --- | --- | --- |",
+    ]
+    for case in cases:
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    case.scenario,
+                    str(case.total_steps),
+                    str(case.tests_before_failed),
+                    str(case.tests_after_passed),
+                    str(case.patch_applied),
+                    str(case.rollback_restored),
+                    str(case.subagent_called),
+                ]
+            )
+            + " |"
+        )
+    if failures:
+        lines.extend(["", "## Failures", ""])
+        lines.extend(f"- {failure}" for failure in failures)
+    return "\n".join(lines) + "\n"
 
 
 def result_to_json(result: EvalResult) -> str:

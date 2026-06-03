@@ -109,6 +109,7 @@ def build_repair(ctx: ToolContext) -> dict[str, object]:
     findings = list(subagent.get("findings", []))
     before_code = tests_before.get("returncode")
     after_code = tests_after.get("returncode")
+    rollback_restored = change.get("evidence", {}).get("rollback_restored", False)
     outcome = "PASS" if before_code not in (0, None) and after_code == 0 else "NEEDS REVIEW"
     lines = [
         "## Repair Outcome",
@@ -116,6 +117,7 @@ def build_repair(ctx: ToolContext) -> dict[str, object]:
         f"- Outcome: **{outcome}**",
         f"- Tests before repair: `{before_code}`",
         f"- Tests after repair: `{after_code}`",
+        f"- Rollback restored snapshot: `{rollback_restored}`",
         f"- Files inventoried: `{inventory.get('count', 'n/a')}`",
         f"- Change summary: {change.get('summary', 'n/a')}",
         "",

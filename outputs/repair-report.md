@@ -5,6 +5,7 @@
 - Outcome: **PASS**
 - Tests before repair: `1`
 - Tests after repair: `0`
+- Rollback restored snapshot: `False`
 - Files inventoried: `5`
 - Change summary: repaired: slugify.py changed; tests 1 -> 0
 
@@ -26,7 +27,7 @@
 
 ## Subagent Cross-Check
 
-- Subagent session: `session_2c75aec73a`
+- Subagent session: `session_d10f487e22`
 - Scoped tool count: `5`
 - Findings returned: `1`
 

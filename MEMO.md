@@ -7,21 +7,22 @@ admits real depth in five focused days: broad tool choice, code inspection, test
 subagent review, long-horizon state, and evidence-backed outcomes are all natural parts of the same
 workflow. The runtime presents a model adapter with a searchable tool manifest and then executes the
 selected tool generically; there is no hand-routed chain of conditionals. The registry currently
-contains 76 tools across filesystem, repository, code, quality, patch, planning, reporting,
+contains 77 tools across filesystem, repository, code, quality, patch, planning, reporting,
 external, and subagent namespaces.
 
-The main demo is a repair benchmark. A fixture starts with failing slug-normalization tests. The
-agent inventories the repository, reads files via structured references, runs tests to establish a
-failing baseline, delegates a focused cross-check to an isolated subagent, snapshots the target file,
-applies a constrained function-body patch, validates the broken marker is gone, reruns tests, diffs
-against the snapshot, composes patch/test evidence, and writes a repair report. The parent session
+The main demo is a repair benchmark suite. Three fixtures start with different failing tests:
+slug normalization, off-by-one sequence handling, and boolean config parsing. For each case the
+agent inventories the repository, reads files via structured references, establishes a failing
+baseline, delegates a focused cross-check to an isolated subagent, snapshots the target file, applies
+a constrained function-body patch, reruns tests, rolls back automatically if tests regress, diffs
+against the snapshot, composes patch/test evidence, and writes a repair report. Each parent session
 spans more than 20 tool calls and compacts old observations into working memory while preserving
 structured outputs in an evidence map for later verification.
 
 ## What I Cut
 
 I cut hosted-provider integration, distributed execution, container sandboxing for untrusted
-repositories, richer static analysis, and multi-case repair generalization. The CLI uses
+repositories, richer static analysis, and general multi-file repair. The CLI uses
 deterministic planners so the evaluation is reproducible without credentials, but I included a
 command-backed JSON planner that can hand the same manifest and compacted state to an external model
 process and accept the selected tool call through the same runtime boundary.
