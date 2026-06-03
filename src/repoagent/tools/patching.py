@@ -1,0 +1,218 @@
+"""Patch namespace tools for safe, evidence-producing repository edits."""
+
+from __future__ import annotations
+
+import difflib
+import re
+from pathlib import Path
+
+from repoagent.errors import ToolValidationError
+from repoagent.registry import ToolRegistry, ToolSpec
+from repoagent.tools.base import ToolContext, read_text_lossy, relpath, sha256_file
+
+
+def _schema(**properties: str) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {key: {"type": value} for key, value in properties.items()},
+    }
+
+
+def register(registry: ToolRegistry) -> None:
+    def add(name: str, description: str, handler, **inputs: str) -> None:
+        registry.register(
+            ToolSpec(
+                name=f"patch.{name}",
+                namespace="patch",
+                description=description,
+                input_schema=_schema(**inputs),
+                output_schema={"type": "object"},
+                handler=handler,
+                tags={"patch", "repair", "diff", name},
+            )
+        )
+
+    add("snapshot_file", "Capture file contents and hash before a change.", snapshot_file, path="string")
+    add("plan_text_replacement", "Plan a safe exact text replacement and preview its diff.", plan_text_replacement)
+    add("apply_text_replacement", "Apply an exact text replacement with expected-count guard.", apply_text_replacement)
+    add("replace_function_body", "Replace a Python function body using indentation-aware parsing.", replace_function_body)
+    add("diff_file", "Return current file diff against a prior snapshot.", diff_file)
+    add("validate_no_marker", "Validate that a file no longer contains a forbidden marker.", validate_no_marker)
+    add("restore_snapshot", "Restore a file from a prior snapshot artifact.", restore_snapshot)
+    add("summarize_change", "Summarize patch, validation, and test evidence.", summarize_change)
+
+
+def snapshot_file(ctx: ToolContext) -> dict[str, object]:
+    path = ctx.path(ctx.args["path"])
+    text = read_text_lossy(path)
+    return {
+        "path": relpath(ctx.root, path),
+        "sha256": sha256_file(path),
+        "text": text,
+        "lines": len(text.splitlines()),
+    }
+
+
+def plan_text_replacement(ctx: ToolContext) -> dict[str, object]:
+    path = ctx.path(ctx.args["path"])
+    old = str(ctx.args.get("old", ""))
+    new = str(ctx.args.get("new", ""))
+    if not old:
+        raise ToolValidationError("old text must be non-empty")
+    text = read_text_lossy(path)
+    count = text.count(old)
+    expected = int(ctx.args.get("expected_count", count))
+    if count != expected:
+        raise ToolValidationError(
+            "replacement count did not match expectation",
+            details={"path": relpath(ctx.root, path), "expected": expected, "actual": count},
+        )
+    updated = text.replace(old, new)
+    return {
+        "path": relpath(ctx.root, path),
+        "replacements": count,
+        "diff": _unified_diff(text, updated, relpath(ctx.root, path)),
+        "old_sha256": sha256_file(path),
+    }
+
+
+def apply_text_replacement(ctx: ToolContext) -> dict[str, object]:
+    plan = dict(ctx.args.get("plan", {}))
+    path = ctx.path(str(ctx.args.get("path", plan.get("path", ""))))
+    old = str(ctx.args.get("old", ""))
+    new = str(ctx.args.get("new", ""))
+    expected_count = int(ctx.args.get("expected_count", plan.get("replacements", 1)))
+    text = read_text_lossy(path)
+    actual = text.count(old)
+    if actual != expected_count:
+        raise ToolValidationError(
+            "replacement count changed before apply",
+            details={"path": relpath(ctx.root, path), "expected": expected_count, "actual": actual},
+        )
+    updated = text.replace(old, new)
+    path.write_text(updated, encoding="utf-8")
+    return {
+        "path": relpath(ctx.root, path),
+        "replacements": actual,
+        "diff": _unified_diff(text, updated, relpath(ctx.root, path)),
+        "sha256": sha256_file(path),
+    }
+
+
+def replace_function_body(ctx: ToolContext) -> dict[str, object]:
+    path = ctx.path(ctx.args["path"])
+    function_name = str(ctx.args["function_name"])
+    new_body = str(ctx.args["body"]).rstrip("\n")
+    text = read_text_lossy(path)
+    lines = text.splitlines()
+    start = _find_function_start(lines, function_name)
+    if start is None:
+        raise ToolValidationError(f"function not found: {function_name}")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    body_start = start + 1
+    body_end = body_start
+    while body_end < len(lines):
+        line = lines[body_end]
+        stripped = line.strip()
+        current_indent = len(line) - len(line.lstrip())
+        if stripped and current_indent <= indent:
+            break
+        body_end += 1
+    body_indent = " " * (indent + 4)
+    replacement = [
+        body_indent + body_line if body_line else ""
+        for body_line in new_body.splitlines()
+    ]
+    updated_lines = lines[:body_start] + replacement + lines[body_end:]
+    updated = "\n".join(updated_lines) + ("\n" if text.endswith("\n") else "")
+    path.write_text(updated, encoding="utf-8")
+    return {
+        "path": relpath(ctx.root, path),
+        "function": function_name,
+        "start_line": start + 1,
+        "end_line": body_end,
+        "diff": _unified_diff(text, updated, relpath(ctx.root, path)),
+        "sha256": sha256_file(path),
+    }
+
+
+def diff_file(ctx: ToolContext) -> dict[str, object]:
+    snapshot = dict(ctx.args.get("snapshot", {}))
+    path = ctx.path(str(ctx.args.get("path", snapshot.get("path", ""))))
+    before = str(snapshot.get("text", ""))
+    after = read_text_lossy(path)
+    return {
+        "path": relpath(ctx.root, path),
+        "changed": before != after,
+        "diff": _unified_diff(before, after, relpath(ctx.root, path)),
+        "old_sha256": snapshot.get("sha256"),
+        "new_sha256": sha256_file(path),
+    }
+
+
+def validate_no_marker(ctx: ToolContext) -> dict[str, object]:
+    path = ctx.path(ctx.args["path"])
+    marker = str(ctx.args["marker"])
+    text = read_text_lossy(path)
+    return {
+        "path": relpath(ctx.root, path),
+        "marker": marker,
+        "present": marker in text,
+        "ok": marker not in text,
+    }
+
+
+def restore_snapshot(ctx: ToolContext) -> dict[str, object]:
+    snapshot = dict(ctx.args["snapshot"])
+    path = ctx.path(str(snapshot["path"]))
+    path.write_text(str(snapshot["text"]), encoding="utf-8")
+    return {"path": relpath(ctx.root, path), "sha256": sha256_file(path), "restored": True}
+
+
+def summarize_change(ctx: ToolContext) -> dict[str, object]:
+    patch = dict(ctx.args.get("patch", {}))
+    validation = dict(ctx.args.get("validation", {}))
+    tests_before = dict(ctx.args.get("tests_before", {}))
+    tests_after = dict(ctx.args.get("tests_after", {}))
+    outcome = (
+        "repaired"
+        if tests_before.get("returncode") not in (0, None)
+        and tests_after.get("returncode") == 0
+        and validation.get("ok", True)
+        else "changed"
+    )
+    evidence = {
+        "patch_path": patch.get("path"),
+        "validation_ok": validation.get("ok"),
+        "tests_before": tests_before.get("returncode"),
+        "tests_after": tests_after.get("returncode"),
+        "changed": bool(patch.get("diff")),
+    }
+    return {
+        "outcome": outcome,
+        "evidence": evidence,
+        "summary": (
+            f"{outcome}: {patch.get('path', 'unknown file')} changed; "
+            f"tests {tests_before.get('returncode')} -> {tests_after.get('returncode')}"
+        ),
+    }
+
+
+def _find_function_start(lines: list[str], function_name: str) -> int | None:
+    pattern = re.compile(rf"^\s*def\s+{re.escape(function_name)}\s*\(")
+    for index, line in enumerate(lines):
+        if pattern.match(line):
+            return index
+    return None
+
+
+def _unified_diff(before: str, after: str, path: str) -> str:
+    return "\n".join(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            lineterm="",
+        )
+    )

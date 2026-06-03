@@ -6,7 +6,15 @@ import argparse
 import shutil
 from pathlib import Path
 
-from repoagent.eval import evaluate, prepare_sample_repo, result_to_json, run_agent
+from repoagent.eval import (
+    evaluate,
+    evaluate_repair,
+    prepare_repair_repo,
+    prepare_sample_repo,
+    result_to_json,
+    run_agent,
+    run_repair_agent,
+)
 from repoagent.tools import build_registry
 
 
@@ -22,10 +30,20 @@ def main(argv: list[str] | None = None) -> int:
     demo_parser.add_argument("--trace", type=Path, default=Path("outputs/demo-trace.jsonl"))
     demo_parser.add_argument("--report", type=Path, default=Path("outputs/demo-report.md"))
 
+    repair_parser = subparsers.add_parser("repair-demo", help="Run autonomous repair demo.")
+    repair_parser.add_argument("--target", type=Path, default=Path("work/repair-target"))
+    repair_parser.add_argument("--trace", type=Path, default=Path("outputs/repair-trace.jsonl"))
+    repair_parser.add_argument("--report", type=Path, default=Path("outputs/repair-report.md"))
+
     eval_parser = subparsers.add_parser("eval", help="Run the evaluation harness.")
     eval_parser.add_argument("--target", type=Path, default=Path("work/eval-target"))
     eval_parser.add_argument("--output", type=Path, default=Path("outputs/eval-report.md"))
     eval_parser.add_argument("--trace", type=Path, default=None)
+
+    repair_eval_parser = subparsers.add_parser("eval-repair", help="Run the repair evaluation harness.")
+    repair_eval_parser.add_argument("--target", type=Path, default=Path("work/repair-eval-target"))
+    repair_eval_parser.add_argument("--output", type=Path, default=Path("outputs/repair-eval-report.md"))
+    repair_eval_parser.add_argument("--trace", type=Path, default=Path("outputs/repair-eval-trace.jsonl"))
 
     args = parser.parse_args(argv)
     if args.command == "inventory":
@@ -44,8 +62,21 @@ def main(argv: list[str] | None = None) -> int:
             shutil.copy2(generated, args.report)
         print(f"status={state.status} steps={state.total_steps} trace={args.trace} report={args.report}")
         return 0 if state.status == "complete" else 1
+    if args.command == "repair-demo":
+        prepare_repair_repo(args.target)
+        state = run_repair_agent(args.target, args.trace)
+        generated = args.target / "REPAIR_REPORT.md"
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        if generated.exists():
+            shutil.copy2(generated, args.report)
+        print(f"status={state.status} steps={state.total_steps} trace={args.trace} report={args.report}")
+        return 0 if state.status == "complete" else 1
     if args.command == "eval":
         result = evaluate(args.target, args.output, args.trace)
+        print(result_to_json(result))
+        return 0 if result.passed else 1
+    if args.command == "eval-repair":
+        result = evaluate_repair(args.target, args.output, args.trace)
         print(result_to_json(result))
         return 0 if result.passed else 1
     return 2

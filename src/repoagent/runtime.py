@@ -42,7 +42,30 @@ class AgentRuntime:
         while state.status == "running" and state.step < self.config.max_steps:
             query = " ".join([state.objective, *state.working_memory[-3:]])
             manifest = self.registry.manifest(query, limit=self.config.candidate_tool_count)
-            call = self.model.next_call(state, manifest)
+            try:
+                call = self.model.next_call(state, manifest)
+            except AgentError as exc:
+                state.status = "failed"
+                self.tracer.emit(
+                    "planner_failed",
+                    session_id=state.session_id,
+                    step=state.step + 1,
+                    error=asdict(exc.to_payload()),
+                )
+                break
+            except Exception as exc:  # pragma: no cover - defensive model boundary
+                state.status = "failed"
+                payload = ToolExecutionError(
+                    str(exc),
+                    details={"type": type(exc).__name__},
+                ).to_payload()
+                self.tracer.emit(
+                    "planner_failed",
+                    session_id=state.session_id,
+                    step=state.step + 1,
+                    error=asdict(payload),
+                )
+                break
             if call is None:
                 state.status = "complete"
                 break
@@ -52,6 +75,7 @@ class AgentRuntime:
             state.result_ids_by_tool.setdefault(result.tool_name, []).append(result.result_id)
             if result.ok:
                 self.artifacts.put(result.result_id, result.output)
+                state.outputs_by_result_id[result.result_id] = result.output
             self._compact_if_needed(state)
         if state.status == "running":
             state.status = "failed"

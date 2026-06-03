@@ -2,11 +2,13 @@
 
 RepoAgent is a production-shaped autonomous agent for repository automation. It can inspect a
 codebase, chain structured tool outputs, spawn an isolated review subagent, run quality checks, and
-emit a triage report.
+emit a triage report. The deeper demo repairs a broken repository by establishing failing tests,
+applying a constrained patch, rerunning tests, and writing an evidence-backed report.
 
 The project is intentionally dependency-light so it can be evaluated without cloud credentials.
 The default model adapter is deterministic for demos and tests, while the runtime boundary expects a
-model to choose tool names from the registry manifest.
+model to choose tool names from the registry manifest. `CommandJsonPlanner` can delegate tool choice
+to any external JSON-speaking model command; deterministic planners are used for reproducible evals.
 
 ## Quickstart
 
@@ -14,17 +16,23 @@ model to choose tool names from the registry manifest.
 python -m pip install -e .
 python -m pytest
 python -m repoagent.cli demo --target work/demo-target --trace outputs/demo-trace.jsonl --report outputs/demo-report.md
+python -m repoagent.cli repair-demo --target work/repair-target --trace outputs/repair-trace.jsonl --report outputs/repair-report.md
 python -m repoagent.cli eval --output outputs/eval-report.md
+python -m repoagent.cli eval-repair --output outputs/repair-eval-report.md
 ```
 
 ## What To Inspect
 
 - `src/repoagent/runtime.py` contains the autonomous loop, context compaction, retries, rate
   limiting, structured references, and trace emission.
-- `src/repoagent/tools/` contains 60+ tools across filesystem, repository, code, quality, planning,
-  reporting, external, and subagent namespaces.
+- `src/repoagent/tools/` contains 70+ tools across filesystem, repository, code, quality, patch,
+  planning, reporting, external, and subagent namespaces.
+- `src/repoagent/tools/patching.py` contains guarded edit tools that produce snapshots, diffs, and
+  validation evidence.
 - `src/repoagent/tools/subagent.py` creates a separate runtime with an isolated state and scoped
   read-only registry.
+- `src/repoagent/models.py` contains both the repository review planner and the autonomous repair
+  planner used by the benchmark, plus a command-backed JSON planner for external model control.
 - `tests/test_integration_long_horizon.py` verifies a single session crossing more than 20 tool
-  calls.
+  calls, plus a before/after repair benchmark.
 - `MEMO.md` is the required one-page memo.

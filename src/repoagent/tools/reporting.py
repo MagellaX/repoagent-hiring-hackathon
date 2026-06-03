@@ -34,6 +34,7 @@ def register(registry: ToolRegistry) -> None:
     add("append_section", "Append a section to a Markdown report.", append_section, path="string")
     add("render_json", "Render structured data as JSON text.", render_json, data="object")
     add("build_review", "Build a repository review report from structured inputs.", build_review)
+    add("build_repair", "Build an evidence-backed autonomous repair report.", build_repair)
     add("emit_artifact", "Emit a named structured artifact for downstream tools.", emit_artifact)
 
 
@@ -96,6 +97,61 @@ def build_review(ctx: ToolContext) -> dict[str, object]:
         ]
     )
     return {"markdown": "\n".join(lines) + "\n", "findings": findings}
+
+
+def build_repair(ctx: ToolContext) -> dict[str, object]:
+    inventory = ctx.args.get("inventory", {})
+    tests_before = ctx.args.get("tests_before", {})
+    tests_after = ctx.args.get("tests_after", {})
+    subagent = ctx.args.get("subagent", {})
+    change = ctx.args.get("change", {})
+    diff = ctx.args.get("diff", {})
+    findings = list(subagent.get("findings", []))
+    before_code = tests_before.get("returncode")
+    after_code = tests_after.get("returncode")
+    outcome = "PASS" if before_code not in (0, None) and after_code == 0 else "NEEDS REVIEW"
+    lines = [
+        "## Repair Outcome",
+        "",
+        f"- Outcome: **{outcome}**",
+        f"- Tests before repair: `{before_code}`",
+        f"- Tests after repair: `{after_code}`",
+        f"- Files inventoried: `{inventory.get('count', 'n/a')}`",
+        f"- Change summary: {change.get('summary', 'n/a')}",
+        "",
+        "## Patch Evidence",
+        "",
+        "```diff",
+        str(diff.get("diff", "")).rstrip(),
+        "```",
+        "",
+        "## Subagent Cross-Check",
+        "",
+        f"- Subagent session: `{subagent.get('subagent_session_id', 'n/a')}`",
+        f"- Scoped tool count: `{subagent.get('scoped_tool_count', 'n/a')}`",
+        f"- Findings returned: `{len(findings)}`",
+        "",
+        "## Test Evidence",
+        "",
+        "### Before",
+        "",
+        "```text",
+        str(tests_before.get("stdout_tail", "")).rstrip()[-1200:],
+        "```",
+        "",
+        "### After",
+        "",
+        "```text",
+        str(tests_after.get("stdout_tail", "")).rstrip()[-1200:],
+        "```",
+    ]
+    return {
+        "markdown": "\n".join(lines) + "\n",
+        "outcome": outcome,
+        "tests_before": before_code,
+        "tests_after": after_code,
+        "change": change,
+    }
 
 
 def emit_artifact(ctx: ToolContext) -> dict[str, object]:

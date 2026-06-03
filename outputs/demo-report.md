@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-- Risk level: **medium** (score 6)
+- Risk level: **medium** (score 12)
 - Files inventoried: 5
 - Tests ran: True
 - Subagent findings: 2

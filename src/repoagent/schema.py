@@ -54,6 +54,7 @@ class AgentState:
     observations: list[Observation] = field(default_factory=list)
     working_memory: list[str] = field(default_factory=list)
     result_ids_by_tool: dict[str, list[str]] = field(default_factory=dict)
+    outputs_by_result_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     total_steps: int = 0
     status: Literal["running", "complete", "failed"] = "running"
 
