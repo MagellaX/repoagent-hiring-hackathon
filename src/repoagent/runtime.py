@@ -44,7 +44,9 @@ class AgentRuntime:
             manifest = self.registry.manifest(query, limit=self.config.candidate_tool_count)
             try:
                 call = self.model.next_call(state, manifest)
+                self._emit_planner_events(state)
             except AgentError as exc:
+                self._emit_planner_events(state)
                 state.status = "failed"
                 self.tracer.emit(
                     "planner_failed",
@@ -54,6 +56,7 @@ class AgentRuntime:
                 )
                 break
             except Exception as exc:  # pragma: no cover - defensive model boundary
+                self._emit_planner_events(state)
                 state.status = "failed"
                 payload = ToolExecutionError(
                     str(exc),
@@ -75,7 +78,7 @@ class AgentRuntime:
             if result.ok:
                 state.result_ids_by_tool.setdefault(result.tool_name, []).append(result.result_id)
                 self.artifacts.put(result.result_id, result.output)
-                state.outputs_by_result_id[result.result_id] = result.output
+            state.outputs_by_result_id[result.result_id] = result.output
             self._compact_if_needed(state)
         if state.status == "running":
             state.status = "failed"
@@ -139,6 +142,18 @@ class AgentRuntime:
             registry_factory=self.registry_factory,
         )
         return spec.handler(context)
+
+    def _emit_planner_events(self, state: AgentState) -> None:
+        consume = getattr(self.model, "consume_trace_events", None)
+        if not callable(consume):
+            return
+        for event in consume():
+            self.tracer.emit(
+                "planner_model_attempt",
+                session_id=state.session_id,
+                step=state.step + 1,
+                **event,
+            )
 
     def _error_result(self, state: AgentState, call: ToolCall, payload: ErrorPayload) -> ToolResult:
         result = ToolResult(

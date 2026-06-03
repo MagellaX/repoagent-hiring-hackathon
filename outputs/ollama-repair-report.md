@@ -9,6 +9,18 @@
 - Files inventoried: `5`
 - Change summary: repaired: slugify.py changed; tests 1 -> 0
 
+## Diagnostic Gates
+
+- Tests discovered: `1`
+- Public API symbols: `3`
+- Target file lines: `8`
+- Target complexity: `normalize_slug=1`
+- TODO/FIXME hints: `1`
+- Static scan findings: `0`
+- Top hotspot: `README.md` score `15`
+- Syntax after patch valid: `True`
+- Lint before/after ok: `True` -> `True`
+
 ## Patch Evidence
 
 ```diff
@@ -27,7 +39,7 @@
 
 ## Subagent Cross-Check
 
-- Subagent session: `session_b9ca8c0735`
+- Subagent session: `session_8faf8b184e`
 - Scoped tool count: `5`
 - Findings returned: `1`
 

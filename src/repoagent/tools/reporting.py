@@ -106,11 +106,26 @@ def build_repair(ctx: ToolContext) -> dict[str, object]:
     subagent = ctx.args.get("subagent", {})
     change = ctx.args.get("change", {})
     diff = ctx.args.get("diff", {})
+    diagnostics = dict(ctx.args.get("diagnostics", {}))
     findings = list(subagent.get("findings", []))
     before_code = tests_before.get("returncode")
     after_code = tests_after.get("returncode")
     rollback_restored = change.get("evidence", {}).get("rollback_restored", False)
     outcome = "PASS" if before_code not in (0, None) and after_code == 0 else "NEEDS REVIEW"
+    lint_before = diagnostics.get("lint_before", {})
+    lint_after = diagnostics.get("lint_after", {})
+    static_scan = diagnostics.get("static_scan", {})
+    risk_hotspots = diagnostics.get("risk_hotspots", {})
+    api_surface = diagnostics.get("api_surface", {})
+    test_discovery = diagnostics.get("tests", {})
+    target_summary = diagnostics.get("target_summary", {})
+    complexity = diagnostics.get("complexity", {})
+    syntax_after = diagnostics.get("syntax_after", {})
+    todos = diagnostics.get("todos", {})
+    complexity_summary = ", ".join(
+        f"{item.get('name')}={item.get('complexity')}" for item in complexity.get("functions", [])[:5]
+    )
+    top_hotspot = next(iter(risk_hotspots.get("hotspots", [])), {})
     lines = [
         "## Repair Outcome",
         "",
@@ -120,6 +135,18 @@ def build_repair(ctx: ToolContext) -> dict[str, object]:
         f"- Rollback restored snapshot: `{rollback_restored}`",
         f"- Files inventoried: `{inventory.get('count', 'n/a')}`",
         f"- Change summary: {change.get('summary', 'n/a')}",
+        "",
+        "## Diagnostic Gates",
+        "",
+        f"- Tests discovered: `{test_discovery.get('count', 'n/a')}`",
+        f"- Public API symbols: `{api_surface.get('count', 'n/a')}`",
+        f"- Target file lines: `{target_summary.get('lines', 'n/a')}`",
+        f"- Target complexity: `{complexity_summary or 'n/a'}`",
+        f"- TODO/FIXME hints: `{todos.get('count', 'n/a')}`",
+        f"- Static scan findings: `{static_scan.get('count', 'n/a')}`",
+        f"- Top hotspot: `{top_hotspot.get('path', 'none')}` score `{top_hotspot.get('score', 0)}`",
+        f"- Syntax after patch valid: `{syntax_after.get('valid', 'n/a')}`",
+        f"- Lint before/after ok: `{lint_before.get('ok', 'n/a')}` -> `{lint_after.get('ok', 'n/a')}`",
         "",
         "## Patch Evidence",
         "",

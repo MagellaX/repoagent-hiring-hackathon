@@ -7,7 +7,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Protocol
 
 from repoagent.errors import ToolExecutionError, ToolValidationError
@@ -108,13 +108,17 @@ class OpenAICompatiblePlanner:
     )
     focus_tool_names: tuple[str, ...] = ()
     repair_target_file: str | None = None
+    repair_test_file: str | None = None
     repair_target_function: str | None = None
     repair_replacement_body: str | None = None
     repair_removed_marker: str | None = None
+    _trace_events: list[dict[str, object]] = field(default_factory=list, init=False)
 
     def next_call(self, state: AgentState, manifest: list[ToolManifestEntry]) -> ToolCall | None:
+        self._trace_events.clear()
         model_manifest = self._model_manifest(manifest, state)
         if not model_manifest:
+            self._trace_events.append({"attempt": 0, "finish": True, "reason": "no valid model-facing tools"})
             return None
         tool_names = {entry.name for entry in model_manifest}
         planner_input = self._planner_input(state, model_manifest)
@@ -124,6 +128,14 @@ class OpenAICompatiblePlanner:
             try:
                 selection = self._parse_selection(content)
                 if selection is None:
+                    self._trace_events.append(
+                        {
+                            "attempt": attempt,
+                            "valid": True,
+                            "finish": True,
+                            "raw_content": content[:4000],
+                        }
+                    )
                     return None
                 name = self._selection_name(selection)
                 if name not in tool_names:
@@ -151,6 +163,16 @@ class OpenAICompatiblePlanner:
                     name,
                     self._selection_arguments(selection),
                 )
+                self._trace_events.append(
+                    {
+                        "attempt": attempt,
+                        "valid": True,
+                        "finish": False,
+                        "tool": name,
+                        "arguments": arguments,
+                        "raw_content": content[:4000],
+                    }
+                )
                 return ToolCall(
                     name=name,
                     arguments=arguments,
@@ -158,6 +180,15 @@ class OpenAICompatiblePlanner:
                 )
             except ToolValidationError as exc:
                 detail_text = f" Details: {exc.details}" if getattr(exc, "details", None) else ""
+                self._trace_events.append(
+                    {
+                        "attempt": attempt,
+                        "valid": False,
+                        "error": str(exc),
+                        "details": getattr(exc, "details", {}),
+                        "raw_content": content[:4000],
+                    }
+                )
                 corrections.append(
                     "Attempt "
                     f"{attempt} was invalid: {exc}.{detail_text} Valid tool names are: "
@@ -167,6 +198,11 @@ class OpenAICompatiblePlanner:
             "model did not return a valid tool call after retries",
             details={"attempts": self.max_selection_attempts, "last_error": corrections[-1] if corrections else ""},
         )
+
+    def consume_trace_events(self) -> list[dict[str, object]]:
+        events = list(self._trace_events)
+        self._trace_events.clear()
+        return events
 
     def _model_manifest(
         self,
@@ -277,6 +313,8 @@ class OpenAICompatiblePlanner:
     def _is_unhelpful_repeat(self, state: AgentState, name: str) -> bool:
         if self.repair_target_file and name == "quality.run_tests":
             return len(state.result_ids_by_tool.get(name, [])) >= 2
+        if self.repair_target_file and name == "quality.run_lint_python":
+            return len(state.result_ids_by_tool.get(name, [])) >= 2
         if self.repair_target_file and name == "fs.read_text":
             return len(state.result_ids_by_tool.get(name, [])) >= 3
         return name in state.result_ids_by_tool and name not in set(self.allow_repeated_tools)
@@ -287,38 +325,67 @@ class OpenAICompatiblePlanner:
         called = state.result_ids_by_tool
         if "report.write_markdown" in called:
             return ()
-        if "quality.run_tests" not in called:
-            return (
-                "quality.run_tests",
-                "fs.tree",
+
+        missing = self._missing_tools(
+            state,
+            (
+                "plan.create",
                 "repo.detect",
+                "fs.tree",
                 "repo.test_discovery",
                 "code.api_surface",
-            )
-        if "subagent.code_review" not in called:
-            return (
-                "subagent.code_review",
-                "fs.read_text",
-                "repo.test_discovery",
+            ),
+        )
+        if missing:
+            return missing
+        if "quality.run_tests" not in called:
+            return ("quality.run_tests",)
+
+        if not self._path_tool_seen(state, "fs.read_text", self.repair_target_file):
+            return ("fs.read_text",)
+        if self.repair_test_file and not self._path_tool_seen(state, "fs.read_text", self.repair_test_file):
+            return ("fs.read_text",)
+
+        missing = self._missing_tools(
+            state,
+            (
+                "code.summarize_file",
                 "code.extract_symbols",
-            )
-        if "patch.snapshot_file" not in called:
-            return (
-                "patch.snapshot_file",
-                "fs.read_text",
-                "code.extract_symbols",
+                "code.complexity_estimate",
                 "code.find_todos",
-            )
+                "subagent.code_review",
+            ),
+        )
+        if missing:
+            return missing
+
+        missing = self._missing_tools(
+            state,
+            (
+                "quality.run_lint_python",
+                "quality.static_scan",
+                "repo.risk_hotspots",
+            ),
+        )
+        if missing:
+            return missing
+
+        if "patch.snapshot_file" not in called:
+            return ("patch.snapshot_file",)
         if "patch.replace_function_body" not in called:
             return (
                 "patch.replace_function_body",
                 "fs.read_text",
                 "code.extract_symbols",
             )
-        if "patch.validate_no_marker" not in called:
-            return ("patch.validate_no_marker", "quality.run_tests")
         if len(called.get("quality.run_tests", [])) < 2:
             return ("quality.run_tests",)
+        if "code.format_python_ast" not in called:
+            return ("code.format_python_ast",)
+        if len(called.get("quality.run_lint_python", [])) < 2:
+            return ("quality.run_lint_python",)
+        if "patch.validate_no_marker" not in called:
+            return ("patch.validate_no_marker",)
         if "patch.rollback_if_regressed" not in called:
             return ("patch.rollback_if_regressed",)
         if "patch.diff_file" not in called:
@@ -337,24 +404,50 @@ class OpenAICompatiblePlanner:
             return []
         called = state.result_ids_by_tool
         hints: list[str] = []
+        if "plan.create" not in called:
+            hints.append("Create a short repair plan so long-horizon progress is explicit.")
+        if "repo.detect" not in called:
+            hints.append("Detect repository shape before choosing quality gates.")
         if "fs.tree" not in called:
             hints.append("Inventory the repository before choosing a patch target.")
-        if "fs.read_many" not in called and "fs.tree" in called:
-            hints.append("Read files from the fs.tree result using a structured $ref.")
         if "repo.test_discovery" not in called:
             hints.append("Discover tests so failures can be interpreted.")
+        if "code.api_surface" not in called:
+            hints.append("List the public API before changing behavior.")
         if "quality.run_tests" not in called:
             hints.append("Run tests before patching to establish the failing baseline.")
-        if "subagent.code_review" not in called and "quality.run_tests" in called:
+        if self.repair_target_file and not self._path_tool_seen(state, "fs.read_text", self.repair_target_file):
+            hints.append(f"Read the target implementation `{self.repair_target_file}`.")
+        if self.repair_test_file and not self._path_tool_seen(state, "fs.read_text", self.repair_test_file):
+            hints.append(f"Read the failing test file `{self.repair_test_file}`.")
+        if "code.summarize_file" not in called:
+            hints.append("Summarize the target file before editing.")
+        if "code.extract_symbols" not in called:
+            hints.append("Extract symbols from the target file.")
+        if "code.complexity_estimate" not in called:
+            hints.append("Estimate target function complexity before patching.")
+        if "code.find_todos" not in called:
+            hints.append("Check TODO/FIXME hints across the repository.")
+        if "subagent.code_review" not in called:
             hints.append("Ask the isolated subagent for a focused review before editing.")
+        if "quality.static_scan" not in called:
+            hints.append("Run static risk scanning before patching.")
+        if "repo.risk_hotspots" not in called:
+            hints.append("Score repository hotspots before patching.")
+        if len(called.get("quality.run_lint_python", [])) == 0:
+            hints.append("Run Python lint/syntax checks before patching.")
         if "patch.snapshot_file" not in called and "quality.run_tests" in called:
             hints.append("Snapshot the target file before applying a patch.")
         if "patch.replace_function_body" not in called and "patch.snapshot_file" in called:
             hints.append("Apply the minimal function-body repair once evidence identifies the bug.")
+        if "patch.replace_function_body" in called and "code.format_python_ast" not in called:
+            hints.append("Parse the edited Python file after patching.")
         if "patch.replace_function_body" in called and "patch.validate_no_marker" not in called:
             hints.append("Validate that the broken implementation marker is gone.")
         if len(called.get("quality.run_tests", [])) == 1 and "patch.replace_function_body" in called:
             hints.append("Run tests again after the patch.")
+        if "patch.replace_function_body" in called and len(called.get("quality.run_lint_python", [])) < 2:
+            hints.append("Run Python lint/syntax checks again after patching.")
         if "patch.rollback_if_regressed" not in called and len(called.get("quality.run_tests", [])) >= 2:
             hints.append("Check whether rollback is needed after post-patch tests.")
         if "report.build_repair" not in called and "patch.summarize_change" in called:
@@ -371,10 +464,14 @@ class OpenAICompatiblePlanner:
             return "fs.read_many requires a prior fs.tree result reference"
         if name == "quality.run_tests" and len(called.get("quality.run_tests", [])) >= 2:
             return "tests already ran before and after the patch; compose evidence instead of rerunning"
+        if name == "quality.run_lint_python" and len(called.get("quality.run_lint_python", [])) >= 2:
+            return "lint already ran before and after the patch; compose evidence instead of rerunning"
         if name == "patch.replace_function_body" and "patch.snapshot_file" not in called:
             return "snapshot the file before patch.replace_function_body"
         if name == "patch.validate_no_marker" and "patch.replace_function_body" not in called:
             return "validate_no_marker should run after patch.replace_function_body"
+        if name == "code.format_python_ast" and "patch.replace_function_body" not in called:
+            return "format_python_ast should run after patch.replace_function_body in repair mode"
         if name == "patch.diff_file" and "patch.snapshot_file" not in called:
             return "patch.diff_file requires a prior patch.snapshot_file"
         if name == "patch.rollback_if_regressed" and len(called.get("quality.run_tests", [])) < 2:
@@ -399,17 +496,21 @@ class OpenAICompatiblePlanner:
         if name == "fs.tree":
             args.setdefault("path", ".")
             args.setdefault("limit", 120)
+        elif name == "plan.create":
+            args["objective"] = f"repair failing tests around {self.repair_target_file}"
         elif name == "fs.read_many" and "fs.tree" in state.result_ids_by_tool:
             args.setdefault("paths", self._latest_ref(state, "fs.tree", "files"))
             args.setdefault("limit", 12)
+        elif name == "fs.read_text":
+            args["path"] = self._next_repair_read_path(state)
         elif name in {
-            "fs.read_text",
             "code.extract_symbols",
             "code.complexity_estimate",
             "code.summarize_file",
+            "code.format_python_ast",
             "patch.snapshot_file",
         }:
-            args.setdefault("path", self.repair_target_file)
+            args["path"] = self.repair_target_file
         elif name == "quality.run_tests":
             args.setdefault("args", ["-q"])
             args.setdefault("timeout_seconds", 60)
@@ -440,17 +541,52 @@ class OpenAICompatiblePlanner:
             args["tests_after"] = {"$ref": {"id": test_ids[-1]}}
         elif name == "report.build_repair":
             test_ids = state.result_ids_by_tool.get("quality.run_tests", [])
+            lint_ids = state.result_ids_by_tool.get("quality.run_lint_python", [])
             args["inventory"] = self._latest_ref(state, "fs.tree")
             args["tests_before"] = {"$ref": {"id": test_ids[0]}}
             args["tests_after"] = {"$ref": {"id": test_ids[-1]}}
             args["subagent"] = self._latest_ref(state, "subagent.code_review")
             args["change"] = self._latest_ref(state, "patch.summarize_change")
             args["diff"] = self._latest_ref(state, "patch.diff_file")
+            args["diagnostics"] = {
+                "repo": self._latest_ref(state, "repo.detect"),
+                "tests": self._latest_ref(state, "repo.test_discovery"),
+                "api_surface": self._latest_ref(state, "code.api_surface"),
+                "target_summary": self._latest_ref(state, "code.summarize_file"),
+                "symbols": self._latest_ref(state, "code.extract_symbols"),
+                "complexity": self._latest_ref(state, "code.complexity_estimate"),
+                "todos": self._latest_ref(state, "code.find_todos"),
+                "static_scan": self._latest_ref(state, "quality.static_scan"),
+                "risk_hotspots": self._latest_ref(state, "repo.risk_hotspots"),
+                "syntax_after": self._latest_ref(state, "code.format_python_ast"),
+                "lint_before": {"$ref": {"id": lint_ids[0]}},
+                "lint_after": {"$ref": {"id": lint_ids[-1]}},
+            }
         elif name == "report.write_markdown":
             args["path"] = "REPAIR_REPORT.md"
             args["title"] = "RepoAgent Ollama-Driven Repair"
             args["body"] = self._latest_ref(state, "report.build_repair", "markdown")
         return args
+
+    def _missing_tools(self, state: AgentState, tool_names: tuple[str, ...]) -> tuple[str, ...]:
+        called = state.result_ids_by_tool
+        return tuple(name for name in tool_names if name not in called)
+
+    def _path_tool_seen(self, state: AgentState, tool_name: str, path: str | None) -> bool:
+        if not path:
+            return False
+        for result_id in state.result_ids_by_tool.get(tool_name, []):
+            output = state.outputs_by_result_id.get(result_id, {})
+            if str(output.get("path")) == path:
+                return True
+        return False
+
+    def _next_repair_read_path(self, state: AgentState) -> str:
+        if self.repair_target_file and not self._path_tool_seen(state, "fs.read_text", self.repair_target_file):
+            return self.repair_target_file
+        if self.repair_test_file and not self._path_tool_seen(state, "fs.read_text", self.repair_test_file):
+            return self.repair_test_file
+        return self.repair_target_file or "."
 
     def _latest_ref(self, state: AgentState, tool_name: str, path: str | None = None) -> dict[str, object]:
         result_id = state.result_ids_by_tool[tool_name][-1]

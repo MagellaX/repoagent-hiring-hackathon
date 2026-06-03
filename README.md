@@ -1,14 +1,14 @@
 # RepoAgent
 
-RepoAgent is a production-shaped autonomous agent for repository automation. It can inspect a
-codebase, chain structured tool outputs, spawn an isolated review subagent, run quality checks, and
-emit a triage report. The deeper demo repairs a broken repository by establishing failing tests,
-applying a constrained patch, rerunning tests, and writing an evidence-backed report.
+RepoAgent is a production-shaped autonomous agent for repository automation and repair. It can
+inspect a codebase, chain structured tool outputs, spawn an isolated review subagent, run quality
+checks, apply guarded patches, and emit an evidence-backed report.
 
 The project is intentionally dependency-light so it can be evaluated without cloud credentials.
-The default model adapter is deterministic for demos and tests, while the runtime boundary expects a
-model to choose tool names from the registry manifest. `CommandJsonPlanner` can delegate tool choice
-to any external JSON-speaking model command; deterministic planners are used for reproducible evals.
+The flagship path uses a local OpenAI-compatible model server through Ollama; deterministic planners
+exist as regression harnesses for repeatable tests. In both cases the runtime boundary is the same:
+a model receives a searchable manifest and compacted state, selects one tool call, and the runtime
+executes it generically.
 
 ## Quickstart
 
@@ -22,7 +22,7 @@ python -m repoagent.cli eval-repair --output outputs/repair-eval-report.md
 python -m repoagent.cli eval-repair-suite --output outputs/repair-suite-report.md
 ```
 
-## Local Model Demo
+## Flagship Local Model Demo
 
 RepoAgent can use any OpenAI-compatible chat completions server for live tool selection. With
 Ollama:
@@ -33,10 +33,10 @@ python -m repoagent.cli ollama-smoke --model qwen2.5-coder:7b --timeout 240
 python -m repoagent.cli repair-demo --planner ollama --model qwen2.5-coder:7b --scenario slugify --max-steps 35 --timeout 240 --trace outputs/ollama-repair-trace.jsonl --report outputs/ollama-repair-report.md
 ```
 
-The deterministic planners remain the recommended path for reproducible evaluation; the Ollama path
-demonstrates that the same runtime can hand the registry manifest and compacted state to a real local
-model. The checked-in Ollama repair artifact shows a completed live model-driven repair: failing
-tests, patch, passing tests, rollback check, diff, and report.
+The checked-in Ollama artifact is the primary evidence. It shows a live local model completing a
+28-tool-call parent repair session with 31 raw planner attempts, 2 invalid model choices rejected by
+the runtime, 4 context compactions, a real isolated subagent session, failing tests, a guarded patch,
+passing tests, rollback check, diff, diagnostic gates, and a final report.
 
 ## What To Inspect
 
@@ -48,10 +48,9 @@ tests, patch, passing tests, rollback check, diff, and report.
   validation evidence.
 - `src/repoagent/tools/subagent.py` creates a separate runtime with an isolated state and scoped
   read-only registry.
-- `src/repoagent/models.py` contains both the repository review planner and the autonomous repair
-  planner used by the benchmark, plus command-backed and OpenAI-compatible planners for external
-  model control. The OpenAI-compatible planner supports dynamic action availability and loop
-  rejection for local-model reliability.
+- `src/repoagent/models.py` contains command-backed and OpenAI-compatible planners for external
+  model control. The Ollama planner records raw model attempts, dynamically gates valid actions, and
+  rejects loops while leaving the model in charge of tool selection.
 - `tests/test_integration_long_horizon.py` verifies a single session crossing more than 20 tool
   calls, plus a multi-case before/after repair benchmark.
 - `MEMO.md` is the required one-page memo.

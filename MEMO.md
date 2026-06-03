@@ -10,32 +10,28 @@ selected tool generically; there is no hand-routed chain of conditionals. The re
 contains 77 tools across filesystem, repository, code, quality, patch, planning, reporting,
 external, and subagent namespaces.
 
-The main demo is a repair benchmark suite. Three fixtures start with different failing tests:
-slug normalization, off-by-one sequence handling, and boolean config parsing. For each case the
-agent inventories the repository, reads files via structured references, establishes a failing
-baseline, delegates a focused cross-check to an isolated subagent, snapshots the target file, applies
-a constrained function-body patch, reruns tests, rolls back automatically if tests regress, diffs
-against the snapshot, composes patch/test evidence, and writes a repair report. Each parent session
-spans more than 20 tool calls and compacts old observations into working memory while preserving
-structured outputs in an evidence map for later verification.
+The flagship artifact is the Ollama-driven repair trace checked into `outputs/`. A local
+`qwen2.5-coder:7b` model completed a 28-tool-call parent session: repository detection, test
+discovery, API-surface analysis, failing baseline, target/test reads, code summaries, isolated
+subagent review, lint/static/risk gates, snapshot, guarded function-body patch, post-patch tests,
+syntax/lint validation, rollback check, diff, composed evidence, and report writing. The trace also
+records 31 raw model attempts, including two invalid choices rejected by the runtime before the model
+recovered. A deterministic three-case repair suite remains as regression scaffolding for repeatable
+tests, not as the product claim.
 
 ## What I Cut
 
 I cut hosted-provider integration, distributed execution, container sandboxing for untrusted
-repositories, richer static analysis, and general multi-file repair. The CLI uses
-deterministic planners so the evaluation is reproducible without credentials, but I included a
-command-backed JSON planner and an OpenAI-compatible planner that can hand the same manifest and
-compacted state to an external/local model process and accept the selected tool call through the same
-runtime boundary. I verified that path with Ollama and `qwen2.5-coder:7b`: the local model selected
-tools for a complete slug repair run, while the runtime enforced valid actions, loop rejection, and
-evidence composition.
+repositories, richer static analysis, and general multi-file repair. I also cut broad live-model
+benchmarking across many local models; the 7B Ollama path is the credible live run, while the
+deterministic planners are there to keep CI and regression evaluation stable without credentials.
 
 ## With More Time
 
-I would add three things first: a small benchmark suite of varied broken repositories, a sandboxed
-execution layer for arbitrary user code, and a hosted LLM adapter evaluated against the deterministic
-planner. After that I would add patch ranking, rollback-on-regression, coverage-guided edits, and a
-trace UI for inspecting parent/subagent sessions side by side.
+I would add three things first: a benchmark suite of varied broken repositories, a sandboxed
+execution layer for arbitrary user code, and a hosted LLM adapter evaluated against the same trace
+schema as the Ollama path. After that I would add patch ranking, coverage-guided edits, and a trace
+UI for inspecting parent/subagent sessions side by side.
 
 ## Decision I Would Defend
 
