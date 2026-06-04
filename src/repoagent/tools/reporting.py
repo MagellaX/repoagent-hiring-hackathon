@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from repoagent.registry import ToolRegistry, ToolSpec
 from repoagent.tools.base import ToolContext, relpath
@@ -14,6 +13,10 @@ def _schema(**properties: str) -> dict[str, object]:
         "type": "object",
         "properties": {key: {"type": value} for key, value in properties.items()},
     }
+
+
+def _clean_fenced_text(value: object) -> str:
+    return "\n".join(line.rstrip() for line in str(value).rstrip().splitlines())
 
 
 def register(registry: ToolRegistry) -> None:
@@ -35,6 +38,7 @@ def register(registry: ToolRegistry) -> None:
     add("render_json", "Render structured data as JSON text.", render_json, data="object")
     add("build_review", "Build a repository review report from structured inputs.", build_review)
     add("build_repair", "Build an evidence-backed autonomous repair report.", build_repair)
+    add("build_council", "Build an autonomous repair-council decision report.", build_council)
     add("emit_artifact", "Emit a named structured artifact for downstream tools.", emit_artifact)
 
 
@@ -151,7 +155,7 @@ def build_repair(ctx: ToolContext) -> dict[str, object]:
         "## Patch Evidence",
         "",
         "```diff",
-        str(diff.get("diff", "")).rstrip(),
+        _clean_fenced_text(diff.get("diff", "")),
         "```",
         "",
         "## Subagent Cross-Check",
@@ -185,3 +189,62 @@ def build_repair(ctx: ToolContext) -> dict[str, object]:
 
 def emit_artifact(ctx: ToolContext) -> dict[str, object]:
     return {"name": ctx.args.get("name", "artifact"), "data": ctx.args.get("data", {})}
+
+
+def build_council(ctx: ToolContext) -> dict[str, object]:
+    baseline = dict(ctx.args.get("baseline", {}))
+    final_tests = dict(ctx.args.get("final_tests", {}))
+    decision = dict(ctx.args.get("decision", {}))
+    audit = dict(ctx.args.get("audit", {}))
+    investigators = list(ctx.args.get("investigators", []))
+    candidates = list(ctx.args.get("candidates", []))
+    verifications = list(ctx.args.get("verifications", []))
+    winner = dict(decision.get("selected_candidate", {}))
+    diff = str(winner.get("diff", ""))
+    outcome = (
+        "PASS"
+        if baseline.get("returncode") not in (0, None)
+        and final_tests.get("returncode") == 0
+        and audit.get("approved") is True
+        else "NEEDS REVIEW"
+    )
+    lines = [
+        "## Council Outcome",
+        "",
+        f"- Outcome: **{outcome}**",
+        f"- Parent tests before/after: `{baseline.get('returncode')}` -> `{final_tests.get('returncode')}`",
+        f"- Investigators: `{len(investigators)}`",
+        f"- Repair candidates: `{len(candidates)}`",
+        f"- Independent verifications: `{len(verifications)}`",
+        f"- Winning candidate: `{decision.get('selected_candidate_id', 'n/a')}`",
+        f"- Decision audit approved: `{audit.get('approved', False)}`",
+        "",
+        "## Candidate Scoreboard",
+        "",
+    ]
+    for item in decision.get("scoreboard", []):
+        lines.append(
+            f"- `{item.get('candidate_id')}`: score `{item.get('score')}`, "
+            f"files `{item.get('changed_file_count')}`, patch lines `{item.get('patch_lines')}`"
+        )
+    lines.extend(
+        [
+            "",
+            "## Winning Patch",
+            "",
+            "```diff",
+            _clean_fenced_text(diff),
+            "```",
+            "",
+            "## Audit Checks",
+            "",
+        ]
+    )
+    for name, passed in audit.get("checks", {}).items():
+        lines.append(f"- {name}: `{passed}`")
+    return {
+        "markdown": "\n".join(lines) + "\n",
+        "outcome": outcome,
+        "selected_candidate_id": decision.get("selected_candidate_id"),
+        "audit_approved": audit.get("approved", False),
+    }

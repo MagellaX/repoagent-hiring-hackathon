@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import py_compile
 import subprocess
-from pathlib import Path
 
 from repoagent.registry import ToolRegistry, ToolSpec
 from repoagent.tools.base import ToolContext, read_text_lossy, relpath, text_files

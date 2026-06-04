@@ -2,42 +2,51 @@
 
 ## What I Built
 
-RepoAgent is a repository-automation and autonomous repair agent. I chose this domain because it
-admits real depth in five focused days: broad tool choice, code inspection, test execution, patching,
-subagent review, long-horizon state, and evidence-backed outcomes are all natural parts of the same
-workflow. The runtime presents a model adapter with a searchable tool manifest and then executes the
-selected tool generically; there is no hand-routed chain of conditionals. The registry currently
-contains 77 tools across filesystem, repository, code, quality, patch, planning, reporting,
-external, and subagent namespaces.
+RepoAgent is an autonomous repository-repair council. I chose repository repair because it admits
+depth across every property in the brief without making those properties ornamental. The lead model
+receives a broken repository and a solution-free objective. It selects from 84 registry tools across
+10 namespaces, gathers evidence, and delegates two independent investigators. Repair workers then
+operate in copied workspaces with isolated state and scoped tools. Successful candidates go to
+separate adversarial verifier sessions. The parent ranks candidates from test outcomes and verifier
+verdicts, audits the winner, and applies it only with original-file hash preconditions.
 
-The flagship artifact is the Ollama-driven repair trace checked into `outputs/`. A local
-`qwen2.5-coder:7b` model completed a 28-tool-call parent session: repository detection, test
-discovery, API-surface analysis, failing baseline, target/test reads, code summaries, isolated
-subagent review, lint/static/risk gates, snapshot, guarded function-body patch, post-patch tests,
-syntax/lint validation, rollback check, diff, composed evidence, and report writing. The trace also
-records 31 raw model attempts, including two invalid choices rejected by the runtime before the model
-recovered. A deterministic three-case repair suite remains as regression scaffolding for repeatable
-tests, not as the product claim.
+The runtime is provider-neutral and production-shaped: searchable tool metadata rather than manual
+dispatch, typed errors, retries with exponential backoff, rate limiting for external tools, JSONL
+observability, structured artifact references, bounded context compaction, and durable checkpoints.
+Checkpoint loading chooses the newest valid atomic-write candidate, so a completed tool call survives
+even if Windows blocks the final rename. Deterministic planners exist only as regression scaffolding;
+the flagship claim is the live local-model council.
+
+The checked-in Ollama trace is the primary evidence. With no target-file or patch hint, the parent
+completed 30 tool calls. It launched two investigators, attempted six isolated repair candidates,
+found two independently passing candidates, obtained two adversarial approvals, ranked and audited a
+winner, applied it to the parent, and passed final tests and lint. Across parent and subagent
+contexts, the trace contains 146 successful tool executions and 15 context compactions. The
+machine outcome grader reports PASS. The trace is intentionally unedited: failed repairs, malformed
+model selections, escalation to the stronger model, interruptions, and recovery remain visible.
 
 ## What I Cut
 
-I cut hosted-provider integration, distributed execution, container sandboxing for untrusted
-repositories, richer static analysis, and general multi-file repair. I also cut broad live-model
-benchmarking across many local models; the 7B Ollama path is the credible live run, while the
-deterministic planners are there to keep CI and regression evaluation stable without credentials.
+I cut container or VM isolation for untrusted repository execution, distributed workers, a trace UI,
+hosted-provider credentials, semantic multi-file merge conflict handling, and broad live-model
+benchmarking. The included outcome harness can run multiple scenarios and trials, but I did not spend
+the window manufacturing a large benchmark result from slow local inference. The completed live run,
+failure modes, and recovery behavior are the deeper artifact.
 
 ## With More Time
 
-I would add three things first: a benchmark suite of varied broken repositories, a sandboxed
-execution layer for arbitrary user code, and a hosted LLM adapter evaluated against the same trace
-schema as the Ollama path. After that I would add patch ranking, coverage-guided edits, and a trace
-UI for inspecting parent/subagent sessions side by side.
+I would first add OS-level sandboxing and resource budgets, then run repeated council-versus-single-
+agent trials across larger real repositories. Next I would add verifier-authored counter-tests,
+confidence calibration from historical outcomes, parallel worker execution, and an operator trace UI
+that can replay decisions from checkpointed artifacts.
 
 ## Decision I Would Defend
 
-I would defend reference-based tool composition over passing large JSON blobs through model context.
-A reasonable alternative is to let the model paste whole prior outputs into later tool calls because
-it is simpler to build. I chose references because they preserve structured composition while keeping
-context bounded: the model can pass `{"$ref": {"id": "...", "path": "files"}}`, the runtime resolves
-it from the artifact store, and context compaction can summarize observations without destroying data
-needed by later tools.
+I would defend **isolated speculative repair followed by outcome-based selection before parent
+mutation** over allowing one capable agent to edit the parent repository directly. Direct editing is
+faster and cheaper, and a reasonable engineer might choose it. I chose the council because autonomy
+in production needs a containment boundary and a falsification path. Workers can fail creatively
+without corrupting the parent; verifiers judge the actual candidate in fresh workspaces; ranking
+consumes structured test evidence; and the final apply is both audited and hash-guarded. This costs
+more inference, but it turns model disagreement and failure into usable evidence instead of hidden
+risk.

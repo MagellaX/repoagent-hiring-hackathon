@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import difflib
 import re
-from pathlib import Path
 
 from repoagent.errors import ToolValidationError
 from repoagent.registry import ToolRegistry, ToolSpec
@@ -33,14 +32,20 @@ def register(registry: ToolRegistry) -> None:
         )
 
     add("snapshot_file", "Capture file contents and hash before a change.", snapshot_file, path="string")
-    add("plan_text_replacement", "Plan a safe exact text replacement and preview its diff.", plan_text_replacement)
-    add("apply_text_replacement", "Apply an exact text replacement with expected-count guard.", apply_text_replacement)
-    add("replace_function_body", "Replace a Python function body using indentation-aware parsing.", replace_function_body)
-    add("diff_file", "Return current file diff against a prior snapshot.", diff_file)
-    add("validate_no_marker", "Validate that a file no longer contains a forbidden marker.", validate_no_marker)
-    add("rollback_if_regressed", "Restore a snapshot automatically when post-patch tests fail.", rollback_if_regressed)
-    add("restore_snapshot", "Restore a file from a prior snapshot artifact.", restore_snapshot)
-    add("summarize_change", "Summarize patch, validation, and test evidence.", summarize_change)
+    add("plan_text_replacement", "Plan a safe exact text replacement and preview its diff.", plan_text_replacement, path="string", old="string", new="string", expected_count="integer")
+    add("apply_text_replacement", "Apply an exact text replacement with expected-count guard.", apply_text_replacement, plan="object", path="string", old="string", new="string", expected_count="integer")
+    add("replace_function_body", "Replace only a Python function's indented body; body must contain statements, not a def line.", replace_function_body, path="string", function_name="string", body="string")
+    add("diff_file", "Return current file diff against a prior snapshot.", diff_file, path="string", snapshot="object")
+    add("validate_no_marker", "Validate that a file no longer contains a forbidden marker.", validate_no_marker, path="string", marker="string")
+    add("rollback_if_regressed", "Restore a snapshot automatically when post-patch tests fail.", rollback_if_regressed, snapshot="object", tests="object")
+    add("restore_snapshot", "Restore a file from a prior snapshot artifact.", restore_snapshot, snapshot="object")
+    add("summarize_change", "Summarize patch, validation, and test evidence.", summarize_change, diff="object", tests="object")
+    add(
+        "apply_candidate",
+        "Apply a structured repair candidate with original-content hash preconditions.",
+        apply_candidate,
+        candidate="object",
+    )
 
 
 def snapshot_file(ctx: ToolContext) -> dict[str, object]:
@@ -132,6 +137,7 @@ def replace_function_body(ctx: ToolContext) -> dict[str, object]:
         "function": function_name,
         "start_line": start + 1,
         "end_line": body_end,
+        "changed": text != updated,
         "diff": _unified_diff(text, updated, relpath(ctx.root, path)),
         "sha256": sha256_file(path),
     }
@@ -223,6 +229,39 @@ def summarize_change(ctx: ToolContext) -> dict[str, object]:
             f"{outcome}: {patch.get('path', 'unknown file')} changed; "
             f"tests {tests_before.get('returncode')} -> {tests_after.get('returncode')}"
         ),
+    }
+
+
+def apply_candidate(ctx: ToolContext) -> dict[str, object]:
+    candidate = dict(ctx.args.get("candidate", {}))
+    changed_files = dict(candidate.get("changed_files", {}))
+    original_hashes = dict(candidate.get("original_hashes", {}))
+    if not changed_files:
+        raise ToolValidationError("candidate contains no changed files")
+    mismatches = []
+    for relative, expected_hash in original_hashes.items():
+        path = ctx.path(str(relative))
+        actual_hash = sha256_file(path) if path.exists() else None
+        if actual_hash != expected_hash:
+            mismatches.append(
+                {"path": str(relative), "expected_sha256": expected_hash, "actual_sha256": actual_hash}
+            )
+    if mismatches:
+        raise ToolValidationError(
+            "candidate precondition hashes do not match parent workspace",
+            details={"mismatches": mismatches},
+        )
+    applied = []
+    for relative, text in changed_files.items():
+        path = ctx.path(str(relative))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(text), encoding="utf-8")
+        applied.append({"path": str(relative), "sha256": sha256_file(path)})
+    return {
+        "candidate_id": candidate.get("candidate_id"),
+        "applied": applied,
+        "changed_file_count": len(applied),
+        "diff": candidate.get("diff", ""),
     }
 
 

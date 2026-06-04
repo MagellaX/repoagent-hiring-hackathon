@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from repoagent.artifacts import ArtifactStore
+from repoagent.checkpoint import JsonCheckpointStore
 from repoagent.errors import AgentError, ErrorPayload, ToolExecutionError
 from repoagent.models import ModelAdapter
 from repoagent.observability import JsonlTracer
@@ -28,9 +29,28 @@ class AgentRuntime:
     retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
     rate_limiter: TokenBucketRateLimiter = field(default_factory=TokenBucketRateLimiter)
     registry_factory: Any = None
+    checkpoint_store: JsonCheckpointStore | None = None
+    parent_session_id: str | None = None
+    parent_call_id: str | None = None
+    role: str = "lead"
 
-    def run(self, objective: str) -> AgentState:
-        state = AgentState(objective=objective, root=self.root.resolve())
+    def run(self, objective: str, *, resume: bool = False) -> AgentState:
+        if resume and self.checkpoint_store and self.checkpoint_store.exists():
+            state, artifacts = self.checkpoint_store.load()
+            self.artifacts = artifacts
+            state.status = "running"
+            self.tracer.emit(
+                "session_resumed",
+                session_id=state.session_id,
+                objective=state.objective,
+                root=str(state.root),
+                role=self.role,
+                resumed_from_step=state.total_steps,
+                parent_session_id=self.parent_session_id,
+                parent_call_id=self.parent_call_id,
+            )
+        else:
+            state = AgentState(objective=objective, root=self.root.resolve())
         self.tracer.emit(
             "session_started",
             session_id=state.session_id,
@@ -38,6 +58,10 @@ class AgentRuntime:
             root=str(state.root),
             tool_count=len(self.registry.all()),
             namespaces=sorted(self.registry.namespaces()),
+            role=self.role,
+            parent_session_id=self.parent_session_id,
+            parent_call_id=self.parent_call_id,
+            resumed=resume,
         )
         while state.status == "running" and state.step < self.config.max_steps:
             query = " ".join([state.objective, *state.working_memory[-3:]])
@@ -80,8 +104,23 @@ class AgentRuntime:
                 self.artifacts.put(result.result_id, result.output)
             state.outputs_by_result_id[result.result_id] = result.output
             self._compact_if_needed(state)
+            self._save_checkpoint(state)
+            if (
+                self.config.interrupt_after_steps is not None
+                and state.total_steps >= self.config.interrupt_after_steps
+            ):
+                state.status = "interrupted"
+                self._save_checkpoint(state)
+                self.tracer.emit(
+                    "session_interrupted",
+                    session_id=state.session_id,
+                    total_steps=state.total_steps,
+                    reason="configured fault injection",
+                )
+                break
         if state.status == "running":
             state.status = "failed"
+        self._save_checkpoint(state)
         self.tracer.emit(
             "session_completed",
             session_id=state.session_id,
@@ -107,7 +146,7 @@ class AgentRuntime:
             def invoke() -> dict[str, Any]:
                 if spec.external:
                     self.rate_limiter.acquire()
-                return self._invoke_tool(state, spec, resolved_args)
+                return self._invoke_tool(state, spec, resolved_args, call.call_id)
 
             if spec.retryable or spec.external:
                 output, attempts = self.retry_policy.run(invoke)
@@ -132,16 +171,27 @@ class AgentRuntime:
             payload = ToolExecutionError(str(exc), details={"type": type(exc).__name__}).to_payload()
             return self._error_result(state, call, payload)
 
-    def _invoke_tool(self, state: AgentState, spec: ToolSpec, args: dict[str, Any]) -> dict[str, Any]:
+    def _invoke_tool(
+        self,
+        state: AgentState,
+        spec: ToolSpec,
+        args: dict[str, Any],
+        call_id: str,
+    ) -> dict[str, Any]:
         context = ToolContext(
             root=state.root,
             args=args,
             artifacts=self.artifacts,
             tracer=self.tracer,
             session_id=state.session_id,
+            call_id=call_id,
             registry_factory=self.registry_factory,
         )
         return spec.handler(context)
+
+    def _save_checkpoint(self, state: AgentState) -> None:
+        if self.checkpoint_store is not None:
+            self.checkpoint_store.save(state, self.artifacts)
 
     def _emit_planner_events(self, state: AgentState) -> None:
         consume = getattr(self.model, "consume_trace_events", None)

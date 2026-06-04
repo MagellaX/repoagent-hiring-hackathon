@@ -7,6 +7,8 @@ import json
 import shutil
 from pathlib import Path
 
+from repoagent.checkpoint import JsonCheckpointStore
+from repoagent.council_eval import council_result_to_json, evaluate_council_trials
 from repoagent.eval import (
     evaluate,
     evaluate_repair,
@@ -18,7 +20,7 @@ from repoagent.eval import (
     run_agent,
     run_repair_agent,
 )
-from repoagent.models import OpenAICompatiblePlanner
+from repoagent.models import OpenAICompatiblePlanner, RepairCouncilPlanner
 from repoagent.observability import JsonlTracer
 from repoagent.runtime import AgentRuntime
 from repoagent.schema import AgentConfig
@@ -47,6 +49,46 @@ def main(argv: list[str] | None = None) -> int:
     repair_parser.add_argument("--base-url", default="http://localhost:11434/v1")
     repair_parser.add_argument("--timeout", type=float, default=180.0)
     repair_parser.add_argument("--max-steps", type=int, default=34)
+
+    council_parser = subparsers.add_parser(
+        "council-demo",
+        help="Run the solution-free live-model autonomous repair council.",
+    )
+    council_parser.add_argument("--target", type=Path, default=Path("work/council-target"))
+    council_parser.add_argument("--trace", type=Path, default=Path("outputs/council-trace.jsonl"))
+    council_parser.add_argument("--report", type=Path, default=Path("outputs/council-report.md"))
+    council_parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=Path("outputs/council-checkpoint.json"),
+    )
+    council_parser.add_argument("--scenario", default="slugify")
+    council_parser.add_argument("--model", default="qwen2.5-coder:7b")
+    council_parser.add_argument("--delegate-model", default=None)
+    council_parser.add_argument("--base-url", default="http://localhost:11434/v1")
+    council_parser.add_argument("--timeout", type=float, default=180.0)
+    council_parser.add_argument("--max-tokens", type=int, default=256)
+    council_parser.add_argument("--delegate-max-tokens", type=int, default=256)
+    council_parser.add_argument("--max-steps", type=int, default=40)
+    council_parser.add_argument("--interrupt-after", type=int, default=None)
+    council_parser.add_argument("--resume", action="store_true")
+
+    council_eval_parser = subparsers.add_parser(
+        "eval-council",
+        help="Run solution-free live-model council trials and grade final repository state.",
+    )
+    council_eval_parser.add_argument("--target-root", type=Path, default=Path("work/council-eval"))
+    council_eval_parser.add_argument("--output", type=Path, default=Path("outputs/council-eval.md"))
+    council_eval_parser.add_argument("--trace-dir", type=Path, default=Path("outputs/council-trials"))
+    council_eval_parser.add_argument("--scenarios", default="slugify,last-item,config-bool")
+    council_eval_parser.add_argument("--trials", type=int, default=1)
+    council_eval_parser.add_argument("--model", default="qwen2.5-coder:7b")
+    council_eval_parser.add_argument("--delegate-model", default=None)
+    council_eval_parser.add_argument("--base-url", default="http://localhost:11434/v1")
+    council_eval_parser.add_argument("--timeout", type=float, default=180.0)
+    council_eval_parser.add_argument("--max-tokens", type=int, default=256)
+    council_eval_parser.add_argument("--delegate-max-tokens", type=int, default=256)
+    council_eval_parser.add_argument("--with-baseline", action="store_true")
 
     eval_parser = subparsers.add_parser("eval", help="Run the evaluation harness.")
     eval_parser.add_argument("--target", type=Path, default=Path("work/eval-target"))
@@ -154,6 +196,67 @@ def main(argv: list[str] | None = None) -> int:
             shutil.copy2(generated, args.report)
         print(f"status={state.status} steps={state.total_steps} trace={args.trace} report={args.report}")
         return 0 if state.status == "complete" else 1
+    if args.command == "council-demo":
+        if not args.resume:
+            prepare_repair_repo(args.target, args.scenario)
+            if args.trace.exists():
+                args.trace.unlink()
+            if args.checkpoint.exists():
+                args.checkpoint.unlink()
+        runtime = AgentRuntime(
+            root=args.target,
+            registry=build_registry(),
+            model=RepairCouncilPlanner(
+                model=args.model,
+                delegate_model=args.delegate_model,
+                base_url=args.base_url,
+                timeout_seconds=args.timeout,
+                max_tokens=args.max_tokens,
+                delegate_max_tokens=args.delegate_max_tokens,
+                max_selection_attempts=6,
+            ),
+            config=AgentConfig(
+                max_steps=args.max_steps,
+                compact_after=8,
+                candidate_tool_count=90,
+                interrupt_after_steps=args.interrupt_after,
+            ),
+            tracer=JsonlTracer(args.trace),
+            checkpoint_store=JsonCheckpointStore(args.checkpoint),
+            role="repair-council-lead",
+        )
+        state = runtime.run(
+            "Autonomously repair the failing tests in this unknown repository. Discover the root "
+            "cause and author the repair without solution hints. Use independent investigators, "
+            "repair workers, and adversarial verifiers; apply only an audited candidate.",
+            resume=args.resume,
+        )
+        generated = args.target / "COUNCIL_REPORT.md"
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        if generated.exists():
+            shutil.copy2(generated, args.report)
+        print(
+            f"status={state.status} steps={state.total_steps} trace={args.trace} "
+            f"checkpoint={args.checkpoint} report={args.report}"
+        )
+        return 0 if state.status in {"complete", "interrupted"} else 1
+    if args.command == "eval-council":
+        result = evaluate_council_trials(
+            target_root=args.target_root,
+            output=args.output,
+            trace_dir=args.trace_dir,
+            model=args.model,
+            delegate_model=args.delegate_model,
+            base_url=args.base_url,
+            timeout_seconds=args.timeout,
+            max_tokens=args.max_tokens,
+            delegate_max_tokens=args.delegate_max_tokens,
+            trials_per_scenario=args.trials,
+            scenario_names=[item.strip() for item in args.scenarios.split(",") if item.strip()],
+            include_baseline=args.with_baseline,
+        )
+        print(council_result_to_json(result))
+        return 0 if result.passed else 1
     if args.command == "eval":
         result = evaluate(args.target, args.output, args.trace)
         print(result_to_json(result))

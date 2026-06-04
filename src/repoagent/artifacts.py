@@ -21,6 +21,13 @@ class ArtifactStore:
         except KeyError as exc:
             raise ToolValidationError(f"unknown artifact reference: {result_id}") from exc
 
+    def export(self) -> dict[str, Any]:
+        return dict(self._items)
+
+    @classmethod
+    def from_export(cls, items: dict[str, Any]) -> "ArtifactStore":
+        return cls(_items=dict(items))
+
     def resolve(self, value: Any) -> Any:
         if isinstance(value, dict) and set(value) == {"$ref"}:
             ref = value["$ref"]

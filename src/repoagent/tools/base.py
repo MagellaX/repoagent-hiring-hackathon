@@ -19,6 +19,7 @@ class ToolContext:
     artifacts: ArtifactStore
     tracer: JsonlTracer
     session_id: str
+    call_id: str = ""
     registry_factory: Any = None
 
     def path(self, value: str | None = None) -> Path:

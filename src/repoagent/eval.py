@@ -510,7 +510,7 @@ def _render_eval_markdown(
         f"- Subagent called: `{'subagent.code_review' in state.result_ids_by_tool}`",
         f"- Long-horizon 20+ calls: `{state.total_steps >= 20}`",
         f"- Tool composition observed: `{'fs.read_many' in state.result_ids_by_tool}`",
-        f"- Context compaction configured in runtime: `True`",
+        "- Context compaction configured in runtime: `True`",
         "",
     ]
     if failures:

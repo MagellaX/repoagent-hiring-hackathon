@@ -1,0 +1,20 @@
+{
+  "audit_approved": true,
+  "baseline_passed": null,
+  "candidate_count": 6,
+  "checkpoint": "outputs\\council-live-checkpoint.json",
+  "context_compactions": 15,
+  "failures": [],
+  "final_tests_passed": true,
+  "investigator_sessions": 2,
+  "parent_steps": 30,
+  "passed": true,
+  "report_written": true,
+  "scenario": "slugify-live",
+  "status": "complete",
+  "trace": "outputs\\council-live-trace.jsonl",
+  "trial": 1,
+  "verified_count": 2,
+  "verifier_sessions": 2,
+  "worker_sessions": 11
+}

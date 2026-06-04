@@ -13,6 +13,17 @@ def test_registry_exposes_many_tools_across_namespaces():
     assert {"fs", "repo", "code", "quality", "subagent"}.issubset(registry.namespaces())
 
 
+def test_mutation_tool_manifests_expose_authoring_contracts():
+    registry = build_registry()
+
+    assert set(registry.get("patch.replace_function_body").input_schema["properties"]) >= {
+        "path",
+        "function_name",
+        "body",
+    }
+    assert set(registry.get("fs.write_text").input_schema["properties"]) >= {"path", "text"}
+
+
 def test_registry_search_selects_candidates_without_conditional_dispatch():
     registry = build_registry()
 

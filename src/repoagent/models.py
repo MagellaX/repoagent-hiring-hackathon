@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
@@ -100,6 +101,10 @@ class OpenAICompatiblePlanner:
     base_url: str = "http://localhost:11434/v1"
     timeout_seconds: float = 60.0
     temperature: float = 0.0
+    max_tokens: int = 256
+    fallback_model: str | None = None
+    fallback_after_attempt: int = 2
+    fallback_after_repair_failures: int | None = None
     max_selection_attempts: int = 5
     allow_repeated_tools: tuple[str, ...] = (
         "quality.run_tests",
@@ -107,6 +112,19 @@ class OpenAICompatiblePlanner:
         "report.append_section",
     )
     focus_tool_names: tuple[str, ...] = ()
+    role_instructions: str = ""
+    required_tool_counts_before_finish: dict[str, int] = field(default_factory=dict)
+    repeat_tool_limits: dict[str, int] = field(default_factory=dict)
+    max_tool_calls_before_finish: int | None = None
+    required_arguments_by_tool: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    repeat_tool_prerequisites: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    use_default_repair_hints: bool = True
+    mutation_tool_names: tuple[str, ...] = ()
+    pre_mutation_required_tools: tuple[str, ...] = ()
+    max_evidence_steps_before_mutation: int | None = None
+    post_mutation_tool_names: tuple[str, ...] = ()
+    request_max_attempts: int = 3
+    request_base_delay_seconds: float = 0.5
     repair_target_file: str | None = None
     repair_test_file: str | None = None
     repair_target_function: str | None = None
@@ -116,6 +134,19 @@ class OpenAICompatiblePlanner:
 
     def next_call(self, state: AgentState, manifest: list[ToolManifestEntry]) -> ToolCall | None:
         self._trace_events.clear()
+        if (
+            self.max_tool_calls_before_finish is not None
+            and state.step >= self.max_tool_calls_before_finish
+            and not self._missing_required_tools(state)
+        ):
+            self._trace_events.append(
+                {
+                    "attempt": 0,
+                    "finish": True,
+                    "reason": "role tool-call budget reached after required evidence was collected",
+                }
+            )
+            return None
         model_manifest = self._model_manifest(manifest, state)
         if not model_manifest:
             self._trace_events.append({"attempt": 0, "finish": True, "reason": "no valid model-facing tools"})
@@ -124,13 +155,21 @@ class OpenAICompatiblePlanner:
         planner_input = self._planner_input(state, model_manifest)
         corrections: list[str] = []
         for attempt in range(1, self.max_selection_attempts + 1):
-            content = self._complete_json(planner_input, corrections)
+            request_model = self._request_model(state, attempt)
+            content = self._complete_json(planner_input, corrections, model=request_model)
             try:
                 selection = self._parse_selection(content)
                 if selection is None:
+                    missing = self._missing_required_tools(state)
+                    if missing:
+                        raise ToolValidationError(
+                            "model attempted to finish before required outcome evidence existed",
+                            details={"missing_required_tools": missing},
+                        )
                     self._trace_events.append(
                         {
                             "attempt": attempt,
+                            "model": request_model,
                             "valid": True,
                             "finish": True,
                             "raw_content": content[:4000],
@@ -138,6 +177,15 @@ class OpenAICompatiblePlanner:
                     )
                     return None
                 name = self._selection_name(selection)
+                if not name:
+                    inferred_name = self._infer_tool_name_from_shape(selection, model_manifest)
+                    if inferred_name:
+                        selection = {
+                            "name": inferred_name,
+                            "arguments": selection,
+                            "reason": "Recovered tool name from a unique registry-schema match.",
+                        }
+                        name = inferred_name
                 if name not in tool_names:
                     raise ToolValidationError(
                         "model selected a tool outside the provided manifest",
@@ -163,9 +211,24 @@ class OpenAICompatiblePlanner:
                     name,
                     self._selection_arguments(selection),
                 )
+                missing_arguments = [
+                    argument
+                    for argument in self.required_arguments_by_tool.get(name, ())
+                    if argument not in arguments or arguments[argument] in (None, "", [])
+                ]
+                if missing_arguments:
+                    raise ToolValidationError(
+                        "model omitted required tool arguments",
+                        details={
+                            "tool": name,
+                            "missing_arguments": missing_arguments,
+                            "arguments": arguments,
+                        },
+                    )
                 self._trace_events.append(
                     {
                         "attempt": attempt,
+                        "model": request_model,
                         "valid": True,
                         "finish": False,
                         "tool": name,
@@ -183,6 +246,7 @@ class OpenAICompatiblePlanner:
                 self._trace_events.append(
                     {
                         "attempt": attempt,
+                        "model": request_model,
                         "valid": False,
                         "error": str(exc),
                         "details": getattr(exc, "details", {}),
@@ -203,6 +267,18 @@ class OpenAICompatiblePlanner:
         events = list(self._trace_events)
         self._trace_events.clear()
         return events
+
+    def _request_model(self, state: AgentState, attempt: int) -> str:
+        if not self.fallback_model:
+            return self.model
+        if (
+            self.fallback_after_repair_failures is not None
+            and self._repair_failure_count(state) >= self.fallback_after_repair_failures
+        ):
+            return self.fallback_model
+        if attempt > self.fallback_after_attempt:
+            return self.fallback_model
+        return self.model
 
     def _model_manifest(
         self,
@@ -227,7 +303,13 @@ class OpenAICompatiblePlanner:
             available.append(entry)
         return available
 
-    def _complete_json(self, planner_input: dict[str, object], corrections: list[str]) -> str:
+    def _complete_json(
+        self,
+        planner_input: dict[str, object],
+        corrections: list[str],
+        *,
+        model: str,
+    ) -> str:
         user_content = json.dumps(planner_input, default=str)
         if corrections:
             user_content += (
@@ -240,8 +322,9 @@ class OpenAICompatiblePlanner:
             {"role": "user", "content": user_content},
         ]
         payload = {
-            "model": self.model,
+            "model": model,
             "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
             "messages": messages,
             "stream": False,
             "response_format": {"type": "json_object"},
@@ -252,18 +335,34 @@ class OpenAICompatiblePlanner:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                response_payload = json.loads(response.read().decode("utf-8"))
-        except (TimeoutError, urllib.error.URLError) as exc:
+        last_error: Exception | None = None
+        for request_attempt in range(1, self.request_max_attempts + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                    response_payload = json.loads(response.read().decode("utf-8"))
+                break
+            except (TimeoutError, urllib.error.URLError, json.JSONDecodeError) as exc:
+                last_error = exc
+                if request_attempt >= self.request_max_attempts:
+                    raise ToolExecutionError(
+                        "OpenAI-compatible planner request failed",
+                        details={
+                            "base_url": self.base_url,
+                            "model": model,
+                            "error": str(exc),
+                            "attempts": request_attempt,
+                        },
+                    ) from exc
+                time.sleep(self.request_base_delay_seconds * (2 ** (request_attempt - 1)))
+        else:  # pragma: no cover - loop always breaks or raises
             raise ToolExecutionError(
                 "OpenAI-compatible planner request failed",
-                details={"base_url": self.base_url, "model": self.model, "error": str(exc)},
-            ) from exc
+                details={"error": str(last_error)},
+            )
         return str(response_payload["choices"][0]["message"]["content"])
 
     def _system_prompt(self) -> str:
-        return (
+        prompt = (
             "You are RepoAgent's tool-selection model. Choose exactly one next tool call from the "
             "provided manifest, or finish. Return only JSON. Valid finish forms are null or "
             "{\"finish\": true}. Valid tool-call form: {\"name\": \"namespace.tool\", "
@@ -273,6 +372,9 @@ class OpenAICompatiblePlanner:
             "{\"$ref\": {\"id\": \"result_x\", \"path\": \"files\"}} when a later tool should "
             "consume structured output from an earlier tool."
         )
+        if self.role_instructions:
+            prompt += "\n\nRole-specific instructions:\n" + self.role_instructions
+        return prompt
 
     def _planner_input(
         self,
@@ -305,10 +407,94 @@ class OpenAICompatiblePlanner:
         }
 
     def _trim_output(self, output: dict[str, object]) -> dict[str, object]:
-        text = json.dumps(output, default=str)
+        compacted = {
+            key: self._compact_observation_value(value, field_name=key)
+            for key, value in output.items()
+        }
+        text = json.dumps(compacted, default=str)
         if len(text) <= 3500:
-            return output
-        return {"truncated_json": text[:3500], "truncated": True}
+            return compacted
+        return {
+            key: (
+                value
+                if isinstance(value, (bool, int, float)) or value is None
+                else self._observation_value_summary(value)
+            )
+            for key, value in compacted.items()
+        } | {"truncated": True, "original_json_chars": len(text)}
+
+    def _compact_observation_value(
+        self,
+        value: object,
+        *,
+        field_name: str | None = None,
+    ) -> object:
+        omitted_fields = {
+            "changed_files",
+            "content",
+            "diff",
+            "json_prefix",
+            "markdown",
+            "raw_content",
+            "text",
+            "truncated_json",
+        }
+        if field_name in omitted_fields:
+            return self._observation_value_summary(value)
+        if isinstance(value, str):
+            if len(value) <= 600:
+                return value
+            return {
+                "chars": len(value),
+                "head": value[:240],
+                "lines": len(value.splitlines()),
+                "tail": value[-160:],
+                "truncated": True,
+            }
+        if isinstance(value, dict):
+            items = list(value.items())
+            compacted = {
+                str(key): self._compact_observation_value(item, field_name=str(key))
+                for key, item in items[:24]
+            }
+            if len(items) > 24:
+                compacted["_omitted_fields"] = len(items) - 24
+            return compacted
+        if isinstance(value, (list, tuple)):
+            retained = list(value[:8])
+            compacted_list = [self._compact_observation_value(item) for item in retained]
+            if len(value) > len(retained):
+                compacted_list.append({"omitted_items": len(value) - len(retained)})
+            return compacted_list
+        return value
+
+    def _observation_value_summary(self, value: object) -> dict[str, object]:
+        if isinstance(value, str):
+            return {
+                "chars": len(value),
+                "lines": len(value.splitlines()),
+                "omitted": True,
+            }
+        if isinstance(value, dict):
+            return {
+                "items": len(value),
+                "keys": [str(key) for key in list(value)[:12]],
+                "omitted": True,
+            }
+        if isinstance(value, (list, tuple)):
+            return {"items": len(value), "omitted": True}
+        return {"omitted": True, "type": type(value).__name__}
+
+    def _missing_required_tools(self, state: AgentState) -> dict[str, dict[str, int]]:
+        missing: dict[str, dict[str, int]] = {}
+        for name, required in self.required_tool_counts_before_finish.items():
+            observed = self._observed_required_count(state, name)
+            if observed < required:
+                missing[name] = {"required": required, "observed": observed}
+        return missing
+
+    def _observed_required_count(self, state: AgentState, name: str) -> int:
+        return len(state.result_ids_by_tool.get(name, []))
 
     def _is_unhelpful_repeat(self, state: AgentState, name: str) -> bool:
         if self.repair_target_file and name == "quality.run_tests":
@@ -317,6 +503,8 @@ class OpenAICompatiblePlanner:
             return len(state.result_ids_by_tool.get(name, [])) >= 2
         if self.repair_target_file and name == "fs.read_text":
             return len(state.result_ids_by_tool.get(name, [])) >= 3
+        if name in self.repeat_tool_limits:
+            return len(state.result_ids_by_tool.get(name, [])) >= self.repeat_tool_limits[name]
         return name in state.result_ids_by_tool and name not in set(self.allow_repeated_tools)
 
     def _repair_stage_tool_names(self, state: AgentState) -> tuple[str, ...] | None:
@@ -399,6 +587,50 @@ class OpenAICompatiblePlanner:
         return ()
 
     def _repair_progress_hints(self, state: AgentState) -> list[str]:
+        bounded_hints: list[str] = []
+        mutation_count = self._effective_mutation_count(state)
+        mutation_seen = mutation_count > 0
+        if (
+            self.max_evidence_steps_before_mutation is not None
+            and state.step >= self.max_evidence_steps_before_mutation
+            and not mutation_seen
+        ):
+            missing_pre_mutation = [
+                tool_name
+                for tool_name in self.pre_mutation_required_tools
+                if not state.result_ids_by_tool.get(tool_name)
+            ]
+            if missing_pre_mutation:
+                bounded_hints.append(
+                    "Evidence budget is exhausted. Gather only this missing required evidence: "
+                    + ", ".join(missing_pre_mutation)
+                    + "."
+                )
+            else:
+                bounded_hints.append(
+                    "Evidence budget is exhausted. Choose one currently listed mutation tool now "
+                    "and author all of its required arguments from the evidence already gathered. "
+                    "Valid mutation tools: "
+                    + ", ".join(self.mutation_tool_names)
+                    + "."
+                )
+        if mutation_seen and self.post_mutation_tool_names:
+            test_ids = state.result_ids_by_tool.get("quality.run_tests", [])
+            if len(test_ids) <= mutation_count:
+                bounded_hints.append("A new mutation exists. Run tests to prove or disprove it.")
+            else:
+                latest_tests = state.outputs_by_result_id.get(test_ids[-1], {})
+                if latest_tests.get("returncode") == 0:
+                    bounded_hints.append(
+                        "Post-mutation tests pass. Complete the remaining outcome-validation tools."
+                    )
+                else:
+                    bounded_hints.append(
+                        "Post-mutation tests failed. Revise the repair with a mutation tool before "
+                        "running tests again."
+                    )
+        if not self.use_default_repair_hints:
+            return bounded_hints
         objective = state.objective.lower()
         if "repair" not in objective and "failing" not in objective:
             return []
@@ -452,9 +684,46 @@ class OpenAICompatiblePlanner:
             hints.append("Check whether rollback is needed after post-patch tests.")
         if "report.build_repair" not in called and "patch.summarize_change" in called:
             hints.append("Build the repair report from composed evidence.")
-        return hints
+        return bounded_hints + hints
 
     def _repair_progress_error(self, state: AgentState, name: str) -> str | None:
+        prerequisites = self.repeat_tool_prerequisites.get(name, ())
+        if state.result_ids_by_tool.get(name) and prerequisites:
+            if not any(state.result_ids_by_tool.get(tool_name) for tool_name in prerequisites):
+                return (
+                    f"a repeated {name} call requires prior evidence from one of: "
+                    + ", ".join(prerequisites)
+                )
+        mutation_count = self._effective_mutation_count(state)
+        mutation_seen = mutation_count > 0
+        if (
+            self.max_evidence_steps_before_mutation is not None
+            and state.step >= self.max_evidence_steps_before_mutation
+            and not mutation_seen
+        ):
+            missing_pre_mutation = tuple(
+                tool_name
+                for tool_name in self.pre_mutation_required_tools
+                if not state.result_ids_by_tool.get(tool_name)
+            )
+            allowed = set(self.mutation_tool_names) | set(missing_pre_mutation)
+            if name not in allowed:
+                return (
+                    "bounded evidence budget exhausted; gather only missing required evidence or "
+                    "author the repair with a mutation tool"
+                )
+        if mutation_seen and self.post_mutation_tool_names:
+            test_ids = state.result_ids_by_tool.get("quality.run_tests", [])
+            if len(test_ids) <= mutation_count:
+                if name != "quality.run_tests":
+                    return "run tests after the latest mutation before any other action"
+            else:
+                latest_tests = state.outputs_by_result_id.get(test_ids[-1], {})
+                if latest_tests.get("returncode") != 0:
+                    if name not in self.mutation_tool_names:
+                        return "post-mutation tests failed; revise the repair before revalidating"
+                elif name not in self.post_mutation_tool_names:
+                    return "after passing post-mutation tests, use only outcome-validation tools"
         if not self.repair_target_file:
             return None
         called = state.result_ids_by_tool
@@ -483,6 +752,37 @@ class OpenAICompatiblePlanner:
         if name == "report.write_markdown" and "report.build_repair" not in called:
             return "write_markdown requires report.build_repair output"
         return None
+
+    def _effective_mutation_count(self, state: AgentState) -> int:
+        return sum(
+            1
+            for tool_name in self.mutation_tool_names
+            for result_id in state.result_ids_by_tool.get(tool_name, [])
+            if self._mutation_changed(state.outputs_by_result_id.get(result_id, {}))
+        )
+
+    def _repair_failure_count(self, state: AgentState) -> int:
+        no_op_mutations = sum(
+            1
+            for tool_name in self.mutation_tool_names
+            for result_id in state.result_ids_by_tool.get(tool_name, [])
+            if not self._mutation_changed(state.outputs_by_result_id.get(result_id, {}))
+        )
+        post_mutation_tests = state.result_ids_by_tool.get("quality.run_tests", [])[1:]
+        failed_tests = sum(
+            1
+            for result_id in post_mutation_tests
+            if state.outputs_by_result_id.get(result_id, {}).get("returncode") != 0
+        )
+        return no_op_mutations + failed_tests
+
+    @staticmethod
+    def _mutation_changed(output: dict[str, object]) -> bool:
+        if "changed" in output:
+            return output.get("changed") is True
+        if "diff" in output:
+            return bool(output.get("diff"))
+        return True
 
     def _complete_repair_arguments(
         self,
@@ -602,11 +902,17 @@ class OpenAICompatiblePlanner:
             text = re.sub(r"```$", "", text).strip()
         try:
             payload = json.loads(text)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
             match = re.search(r"(\{.*\})", text, flags=re.DOTALL)
             if not match:
                 raise ToolValidationError("model did not return parseable JSON", details={"content": content})
-            payload = json.loads(match.group(1))
+            try:
+                payload = json.loads(match.group(1))
+            except json.JSONDecodeError as nested_exc:
+                raise ToolValidationError(
+                    "model did not return parseable JSON",
+                    details={"content": content, "error": str(nested_exc)},
+                ) from exc
         if payload is None:
             return None
         if not isinstance(payload, dict):
@@ -640,6 +946,282 @@ class OpenAICompatiblePlanner:
         source = nested if isinstance(nested, dict) else selection
         arguments = source.get("arguments", {})
         return dict(arguments) if isinstance(arguments, dict) else {}
+
+    def _infer_tool_name_from_shape(
+        self,
+        selection: dict[str, object],
+        manifest: list[ToolManifestEntry],
+    ) -> str | None:
+        ignored = {
+            "reason",
+            "finish",
+            "namespace",
+            "description",
+            "input_schema",
+            "output_schema",
+            "retryable",
+            "external",
+        }
+        supplied = set(selection) - ignored
+        if not supplied:
+            return None
+        matches = []
+        for entry in manifest:
+            properties = set(entry.input_schema.get("properties", {}))
+            if supplied and supplied.issubset(properties):
+                matches.append(entry.name)
+        return matches[0] if len(matches) == 1 else None
+
+
+@dataclass(slots=True)
+class RepairCouncilPlanner(OpenAICompatiblePlanner):
+    """Live-model lead planner for solution-free orchestrator/worker repair."""
+
+    delegate_model: str | None = None
+    delegate_max_tokens: int = 256
+    focus_tool_names: tuple[str, ...] = (
+        "plan.create",
+        "repo.detect",
+        "repo.test_discovery",
+        "repo.language_profile",
+        "repo.dependency_files",
+        "repo.risk_hotspots",
+        "fs.tree",
+        "code.api_surface",
+        "quality.run_tests",
+        "quality.run_lint_python",
+        "quality.static_scan",
+        "subagent.investigate_failure",
+        "subagent.repair_candidate",
+        "subagent.verify_candidate",
+        "council.rank_candidates",
+        "council.audit_decision",
+        "patch.apply_candidate",
+        "report.build_council",
+        "report.write_markdown",
+    )
+    role_instructions: str = (
+        "You are the lead of an autonomous repair council. You receive only a broken repository "
+        "and objective; no target file or solution is supplied. Gather high-signal parent evidence, "
+        "delegate independent investigators and repair workers, send candidates to independent "
+        "verifiers, rank from environment outcomes, audit the winner before mutation, apply only "
+        "the approved candidate, and prove the parent workspace passes. Choose among currently "
+        "valid tools based on evidence. Guardrails enforce safety preconditions but do not choose "
+        "the bug or patch for you."
+    )
+    required_tool_counts_before_finish: dict[str, int] = field(
+        default_factory=lambda: {
+            "plan.create": 1,
+            "repo.detect": 1,
+            "repo.test_discovery": 1,
+            "repo.language_profile": 1,
+            "repo.dependency_files": 1,
+            "repo.risk_hotspots": 1,
+            "fs.tree": 1,
+            "code.api_surface": 1,
+            "quality.static_scan": 1,
+            "quality.run_tests": 2,
+            "subagent.investigate_failure": 2,
+            "subagent.repair_candidate": 2,
+            "subagent.verify_candidate": 2,
+            "council.rank_candidates": 1,
+            "council.audit_decision": 1,
+            "patch.apply_candidate": 1,
+            "quality.run_lint_python": 1,
+            "report.build_council": 1,
+            "report.write_markdown": 1,
+        }
+    )
+    allow_repeated_tools: tuple[str, ...] = (
+        "quality.run_tests",
+        "subagent.investigate_failure",
+        "subagent.repair_candidate",
+        "subagent.verify_candidate",
+    )
+    repeat_tool_limits: dict[str, int] = field(
+        default_factory=lambda: {
+            "quality.run_tests": 2,
+            "subagent.investigate_failure": 2,
+            "subagent.repair_candidate": 6,
+            "subagent.verify_candidate": 4,
+            "council.rank_candidates": 1,
+            "council.audit_decision": 1,
+        }
+    )
+
+    def _observed_required_count(self, state: AgentState, name: str) -> int:
+        if name == "subagent.repair_candidate":
+            return len(self._successful_candidate_result_ids(state))
+        if name == "subagent.verify_candidate":
+            return len(self._successful_result_ids(state, name))
+        if name == "council.audit_decision":
+            return sum(
+                1
+                for result_id in self._successful_result_ids(state, name)
+                if state.outputs_by_result_id.get(result_id, {}).get("approved") is True
+            )
+        return super()._observed_required_count(state, name)
+
+    def _repair_progress_hints(self, state: AgentState) -> list[str]:
+        candidates = len(self._successful_candidate_result_ids(state))
+        verifications = len(self._successful_result_ids(state, "subagent.verify_candidate"))
+        called = state.result_ids_by_tool
+        if candidates < 2:
+            return [
+                f"Need {2 - candidates} more outcome-successful independently authored repair candidate(s)."
+            ]
+        if verifications < 2:
+            return [
+                f"Need {2 - verifications} more independent adversarial verification result(s)."
+            ]
+        if "council.rank_candidates" not in called:
+            return ["Rank the verified candidates from environment outcomes."]
+        if self._observed_required_count(state, "council.audit_decision") < 1:
+            return ["Audit the ranked winner before mutating the parent workspace."]
+        if "patch.apply_candidate" not in called:
+            return ["Apply only the audited winning candidate to the parent workspace."]
+        if len(called.get("quality.run_tests", [])) < 2:
+            return ["Run final parent tests after applying the audited candidate."]
+        if "quality.run_lint_python" not in called:
+            return ["Run final parent lint after the candidate passed parent tests."]
+        if "repo.dependency_files" not in called:
+            return ["Inventory parent dependency manifests before closing the session."]
+        if "report.build_council" not in called:
+            return ["Compose the council report from the structured evidence chain."]
+        if "report.write_markdown" not in called:
+            return ["Write the composed council report to the parent workspace."]
+        return ["All required evidence gates are complete; finish the session."]
+
+    def _is_unhelpful_repeat(self, state: AgentState, name: str) -> bool:
+        required = self.repeat_tool_limits.get(
+            name,
+            self.required_tool_counts_before_finish.get(name, 1),
+        )
+        observed = len(state.result_ids_by_tool.get(name, []))
+        if name in set(self.allow_repeated_tools) or name in self.repeat_tool_limits:
+            return observed >= required
+        return observed >= 1
+
+    def _repair_progress_error(self, state: AgentState, name: str) -> str | None:
+        called = state.result_ids_by_tool
+        tests = len(called.get("quality.run_tests", []))
+        investigations = len(called.get("subagent.investigate_failure", []))
+        candidates = len(self._successful_candidate_result_ids(state))
+        verifications = len(self._successful_result_ids(state, "subagent.verify_candidate"))
+        if "patch.apply_candidate" in called and tests < 2 and name != "quality.run_tests":
+            return "run final parent tests immediately after applying the audited candidate"
+        if name == "quality.run_tests" and tests == 1 and "patch.apply_candidate" not in called:
+            return "reserve the second parent test run for after the audited candidate is applied"
+        if name == "subagent.investigate_failure" and tests < 1:
+            return "establish a failing parent baseline before delegating investigators"
+        if name == "subagent.repair_candidate" and investigations < 2:
+            return "collect two independent investigator results before requesting repair candidates"
+        if name == "subagent.verify_candidate" and candidates <= verifications:
+            return "each verifier requires a distinct unverified repair candidate"
+        if name == "council.rank_candidates" and (candidates < 2 or verifications < 2):
+            return "ranking requires two repair candidates and two independent verifications"
+        if name == "council.audit_decision" and "council.rank_candidates" not in called:
+            return "audit requires a ranked council decision"
+        if name == "patch.apply_candidate" and "council.audit_decision" not in called:
+            return "parent mutation requires an audited council decision"
+        if name == "quality.run_lint_python" and "patch.apply_candidate" not in called:
+            return "run parent lint after applying the audited candidate"
+        if name == "report.build_council" and (
+            "patch.apply_candidate" not in called
+            or tests < 2
+            or "council.audit_decision" not in called
+            or "quality.run_lint_python" not in called
+            or "repo.dependency_files" not in called
+        ):
+            return "build the council report only after audited apply, final tests, lint, and dependency inventory"
+        if name == "report.write_markdown" and "report.build_council" not in called:
+            return "write_markdown requires the composed council report"
+        return None
+
+    def _complete_repair_arguments(
+        self,
+        state: AgentState,
+        name: str,
+        arguments: dict[str, object],
+    ) -> dict[str, object]:
+        args = dict(arguments)
+        if name == "plan.create":
+            args["objective"] = state.objective
+        elif name == "fs.tree":
+            args.setdefault("path", ".")
+            args.setdefault("limit", 200)
+        elif name == "quality.run_tests":
+            args["args"] = ["-q"]
+            args["timeout_seconds"] = 60
+        elif name == "subagent.investigate_failure":
+            args["focus"] = state.objective
+            self._add_model_connection(args)
+        elif name == "subagent.repair_candidate":
+            args["focus"] = state.objective
+            args["investigations"] = self._all_refs(state, "subagent.investigate_failure")
+            self._add_model_connection(args)
+        elif name == "subagent.verify_candidate":
+            candidate_ids = self._successful_candidate_result_ids(state)
+            verified_candidate_ids = {
+                state.outputs_by_result_id.get(result_id, {}).get("candidate_id")
+                for result_id in self._successful_result_ids(state, "subagent.verify_candidate")
+            }
+            candidate_id = next(
+                result_id
+                for result_id in candidate_ids
+                if state.outputs_by_result_id.get(result_id, {}).get("candidate_id")
+                not in verified_candidate_ids
+            )
+            args["candidate"] = {"$ref": {"id": candidate_id}}
+            self._add_model_connection(args)
+        elif name == "council.rank_candidates":
+            args["candidates"] = [
+                {"$ref": {"id": result_id}}
+                for result_id in self._successful_candidate_result_ids(state)
+            ]
+            args["verifications"] = [
+                {"$ref": {"id": result_id}}
+                for result_id in self._successful_result_ids(state, "subagent.verify_candidate")
+            ]
+        elif name == "council.audit_decision":
+            args["decision"] = self._latest_ref(state, "council.rank_candidates")
+        elif name == "patch.apply_candidate":
+            args["candidate"] = self._latest_ref(state, "council.audit_decision", "candidate")
+        elif name == "report.build_council":
+            test_ids = state.result_ids_by_tool["quality.run_tests"]
+            args["baseline"] = {"$ref": {"id": test_ids[0]}}
+            args["final_tests"] = {"$ref": {"id": test_ids[-1]}}
+            args["decision"] = self._latest_ref(state, "council.rank_candidates")
+            args["audit"] = self._latest_ref(state, "council.audit_decision")
+            args["investigators"] = self._all_refs(state, "subagent.investigate_failure")
+            args["candidates"] = self._all_refs(state, "subagent.repair_candidate")
+            args["verifications"] = self._all_refs(state, "subagent.verify_candidate")
+        elif name == "report.write_markdown":
+            args["path"] = "COUNCIL_REPORT.md"
+            args["title"] = "RepoAgent Autonomous Repair Council"
+            args["body"] = self._latest_ref(state, "report.build_council", "markdown")
+        return args
+
+    def _add_model_connection(self, args: dict[str, object]) -> None:
+        args["model"] = self.delegate_model or self.model
+        if self.delegate_model and self.delegate_model != self.model:
+            args["fallback_model"] = self.model
+        args["base_url"] = self.base_url
+        args["timeout_seconds"] = self.timeout_seconds
+        args["max_tokens"] = self.delegate_max_tokens
+
+    def _all_refs(self, state: AgentState, tool_name: str) -> list[dict[str, object]]:
+        return [{"$ref": {"id": result_id}} for result_id in state.result_ids_by_tool.get(tool_name, [])]
+
+    def _successful_result_ids(self, state: AgentState, tool_name: str) -> list[str]:
+        return list(state.result_ids_by_tool.get(tool_name, []))
+
+    def _successful_candidate_result_ids(self, state: AgentState) -> list[str]:
+        return [
+            result_id
+            for result_id in self._successful_result_ids(state, "subagent.repair_candidate")
+            if state.outputs_by_result_id.get(result_id, {}).get("successful") is True
+        ]
 
 
 @dataclass(slots=True)

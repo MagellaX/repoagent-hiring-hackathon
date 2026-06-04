@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import shutil
 import tomllib
-from pathlib import Path
 
 from repoagent.registry import ToolRegistry, ToolSpec
 from repoagent.tools.base import ToolContext, read_text_lossy, relpath, sha256_file, text_files
@@ -38,18 +37,18 @@ def register(registry: ToolRegistry) -> None:
     add("glob", "Find paths matching a glob pattern.", glob, {"type": "object"}, pattern="string")
     add("read_text", "Read one UTF-8 text file.", read_text, {"type": "object"}, path="string")
     add("read_many", "Read many UTF-8 text files.", read_many, {"type": "object"}, paths="array")
-    add("write_text", "Write a UTF-8 text file.", write_text, {"type": "object"}, path="string")
-    add("append_text", "Append UTF-8 text to a file.", append_text, {"type": "object"}, path="string")
-    add("copy_file", "Copy one file to another path.", copy_file, {"type": "object"}, src="string")
-    add("move_file", "Move one file to another path.", move_file, {"type": "object"}, src="string")
+    add("write_text", "Write a UTF-8 text file.", write_text, {"type": "object"}, path="string", text="string")
+    add("append_text", "Append UTF-8 text to a file.", append_text, {"type": "object"}, path="string", text="string")
+    add("copy_file", "Copy one file to another path.", copy_file, {"type": "object"}, src="string", dst="string")
+    add("move_file", "Move one file to another path.", move_file, {"type": "object"}, src="string", dst="string")
     add("delete_file", "Delete a file within the workspace.", delete_file, {"type": "object"}, path="string")
     add("mkdir", "Create a directory within the workspace.", mkdir, {"type": "object"}, path="string")
     add("hash_file", "Return the SHA-256 hash for a file.", hash_file, {"type": "object"}, path="string")
     add("line_count", "Count lines in a text file.", line_count, {"type": "object"}, path="string")
     add("search_text", "Search repository text files for a pattern.", search_text, {"type": "object"}, pattern="string")
-    add("replace_text", "Replace text in one file.", replace_text, {"type": "object"}, path="string")
+    add("replace_text", "Replace text in one file.", replace_text, {"type": "object"}, path="string", old="string", new="string")
     add("read_json", "Read a JSON file.", read_json, {"type": "object"}, path="string")
-    add("write_json", "Write a JSON file.", write_json, {"type": "object"}, path="string")
+    add("write_json", "Write a JSON file.", write_json, {"type": "object"}, path="string", data="object")
     add("read_toml", "Read a TOML file.", read_toml, {"type": "object"}, path="string")
     add("safe_path_check", "Validate that a path remains under the workspace root.", safe_path_check, {"type": "object"}, path="string")
 
@@ -108,8 +107,13 @@ def write_text(ctx: ToolContext) -> dict[str, object]:
     path = ctx.path(ctx.args["path"])
     path.parent.mkdir(parents=True, exist_ok=True)
     text = str(ctx.args.get("text", ""))
+    before = read_text_lossy(path) if path.is_file() else None
     path.write_text(text, encoding="utf-8")
-    return {"path": relpath(ctx.root, path), "bytes": len(text.encode("utf-8"))}
+    return {
+        "path": relpath(ctx.root, path),
+        "bytes": len(text.encode("utf-8")),
+        "changed": before != text,
+    }
 
 
 def append_text(ctx: ToolContext) -> dict[str, object]:
