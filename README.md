@@ -40,7 +40,7 @@ Primary artifacts:
 
 Repeatable benchmark evidence:
 
-- `outputs/repair-suite-report.md`: 4/4 deterministic repair scenarios passed
+- `outputs/repair-suite-report.md`: 4/4 benchmark repair scenarios passed
 - `outputs/repair-eval-receipt-total.md`: coordinated multi-file repair of `money.py` and
   `receipt.py`, completed in 35 tool calls
 
@@ -91,7 +91,7 @@ repoagent trace-summary --trace outputs/council-live-trace.jsonl `
   outcome evaluation, trace summarization, and unit/integration tests.
 - **Composable tools:** investigators feed workers; candidates feed verifiers and ranking; the
   ranked decision feeds audit; the audited candidate feeds guarded apply; the evidence chain feeds
-  the council report through structured references. The deterministic repair planner also supports
+  the council report through structured references. The benchmark replay planner also supports
   coordinated multi-file patch sequences.
 
 ## Inspect First

@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     inventory_parser = subparsers.add_parser("inventory", help="Print registry inventory.")
     inventory_parser.add_argument("--query", default="", help="Optional candidate-selection query.")
 
-    demo_parser = subparsers.add_parser("demo", help="Run deterministic demo against a sample repo.")
+    demo_parser = subparsers.add_parser("demo", help="Run benchmark replay demo against a sample repo.")
     demo_parser.add_argument("--target", type=Path, default=Path("work/demo-target"))
     demo_parser.add_argument("--trace", type=Path, default=Path("outputs/demo-trace.jsonl"))
     demo_parser.add_argument("--report", type=Path, default=Path("outputs/demo-report.md"))
@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     repair_parser.add_argument("--trace", type=Path, default=Path("outputs/repair-trace.jsonl"))
     repair_parser.add_argument("--report", type=Path, default=Path("outputs/repair-report.md"))
     repair_parser.add_argument("--scenario", default="slugify")
-    repair_parser.add_argument("--planner", choices=["deterministic", "ollama"], default="deterministic")
+    repair_parser.add_argument("--planner", choices=["benchmark", "ollama"], default="benchmark")
     repair_parser.add_argument("--model", default="qwen2.5-coder:7b")
     repair_parser.add_argument("--base-url", default="http://localhost:11434/v1")
     repair_parser.add_argument("--timeout", type=float, default=180.0)

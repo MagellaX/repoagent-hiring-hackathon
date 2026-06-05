@@ -14,8 +14,8 @@ The runtime is provider-neutral and production-shaped, not production-grade: sea
 rather than manual dispatch, typed errors, retries with exponential backoff, rate limiting for
 external tools, JSONL observability, structured artifact references, bounded context compaction, and
 durable checkpoints. Checkpoint loading chooses the newest valid atomic-write candidate, so a
-completed tool call survives even if Windows blocks the final rename. Deterministic planners exist as
-regression scaffolding; the flagship claim is the live local-model council.
+completed tool call survives even if Windows blocks the final rename. Benchmark replay planners
+exist as regression scaffolding; the flagship claim is the live local-model council.
 
 The checked-in Ollama trace is the primary evidence. With no target-file or patch hint, the parent
 completed 30 tool calls. It launched two investigators, attempted six isolated repair candidates,
@@ -33,8 +33,8 @@ I cut container or VM isolation for untrusted repository execution, distributed 
 interactive trace replay UI, hosted-provider credentials, semantic merge handling for arbitrary
 multi-file edits, and broad live-model benchmarking. The included outcome harness can run multiple
 scenarios and trials, but I did not spend the window manufacturing a large benchmark result from slow
-local inference. The completed live run, failure modes, recovery behavior, and harder deterministic
-suite are the deeper artifact.
+local inference. The completed live run, failure modes, recovery behavior, and harder benchmark suite
+are the deeper artifact.
 
 ## With More Time
 

@@ -1225,8 +1225,8 @@ class RepairCouncilPlanner(OpenAICompatiblePlanner):
 
 
 @dataclass(slots=True)
-class DeterministicRepoPlanner:
-    """Credential-free planner used by the demo and evaluation harness.
+class BenchmarkReviewPlanner:
+    """Credential-free replay planner used by the review evaluation harness.
 
     The runtime treats this like any other model adapter: it receives a tool manifest and emits a
     structured tool call. This keeps tests reproducible while preserving the same execution
@@ -1433,8 +1433,8 @@ class SubagentReviewPlanner:
 
 
 @dataclass(slots=True)
-class RepoRepairPlanner:
-    """Deterministic repair planner for benchmarked autonomous repair demos."""
+class BenchmarkRepairPlanner:
+    """Credential-free repair replay planner for benchmark scenarios."""
 
     report_path: str = "REPAIR_REPORT.md"
     target_file: str = "slugify.py"

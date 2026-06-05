@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-from repoagent.models import DeterministicRepoPlanner, RepoRepairPlanner
+from repoagent.models import BenchmarkRepairPlanner, BenchmarkReviewPlanner
 from repoagent.observability import JsonlTracer
 from repoagent.runtime import AgentRuntime
 from repoagent.schema import AgentConfig, AgentState
@@ -404,7 +404,7 @@ def run_agent(target: Path, trace_path: Path, *, report_name: str = "REPOAGENT_R
     runtime = AgentRuntime(
         root=target,
         registry=registry,
-        model=DeterministicRepoPlanner(report_path=report_name),
+        model=BenchmarkReviewPlanner(report_path=report_name),
         config=AgentConfig(max_steps=32, compact_after=8, candidate_tool_count=80),
         tracer=JsonlTracer(trace_path),
     )
@@ -425,7 +425,7 @@ def run_repair_agent(
     runtime = AgentRuntime(
         root=target,
         registry=registry,
-        model=RepoRepairPlanner(
+        model=BenchmarkRepairPlanner(
             report_path=report_name,
             target_file=scenario.target_file,
             target_function=scenario.target_function,
