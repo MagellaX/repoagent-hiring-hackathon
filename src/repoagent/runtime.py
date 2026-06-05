@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -230,10 +231,7 @@ class AgentRuntime:
         keep = max(3, self.config.compact_after // 2)
         older = state.observations[:-keep]
         state.observations = state.observations[-keep:]
-        summary = "; ".join(
-            f"{obs.step}:{obs.call.name}->{obs.result.result_id} ok={obs.result.ok}"
-            for obs in older
-        )
+        summary = self._working_memory_summary(older)
         state.working_memory.append(summary)
         self.tracer.emit(
             "context_compacted",
@@ -242,3 +240,45 @@ class AgentRuntime:
             retained=len(state.observations),
             memory_items=len(state.working_memory),
         )
+
+    def _working_memory_summary(self, observations: list[Observation]) -> str:
+        entries = [self._memory_entry(observation) for observation in observations]
+        text = json.dumps(entries, ensure_ascii=True, separators=(",", ":"), default=str)
+        if len(text) <= 4000:
+            return text
+        return text[:3900] + '...{"truncated":true}]'
+
+    def _memory_entry(self, observation: Observation) -> dict[str, Any]:
+        output = observation.result.output
+        entry: dict[str, Any] = {
+            "step": observation.step,
+            "tool": observation.call.name,
+            "ok": observation.result.ok,
+            "result_id": observation.result.result_id,
+        }
+        if observation.call.name == "fs.read_text":
+            entry["path"] = output.get("path")
+            entry["excerpt"] = self._clip(str(output.get("text", "")), 1000)
+        elif observation.call.name == "quality.run_tests":
+            entry["returncode"] = output.get("returncode")
+            entry["stdout_tail"] = self._clip(str(output.get("stdout_tail", "")), 900)
+            entry["stderr_tail"] = self._clip(str(output.get("stderr_tail", "")), 900)
+        elif observation.call.name == "code.import_graph":
+            entry["imports"] = output.get("imports", {})
+            entry["local_imports"] = output.get("local_imports", {})
+        elif observation.call.name in {"fs.write_text", "patch.replace_function_body"}:
+            entry["path"] = output.get("path")
+            entry["changed"] = output.get("changed", bool(output.get("diff")))
+        elif observation.call.name.startswith("subagent."):
+            entry["status"] = output.get("status")
+            entry["successful"] = output.get("successful")
+            entry["rejection_reasons"] = output.get("rejection_reasons", [])
+        return entry
+
+    @staticmethod
+    def _clip(text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        head = max(1, limit // 2)
+        tail = max(1, limit - head - 20)
+        return text[:head] + "\n...[omitted]...\n" + text[-tail:]

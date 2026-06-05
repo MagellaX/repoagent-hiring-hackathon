@@ -38,6 +38,23 @@ Primary artifacts:
 - `outputs/council-live-eval.json`: outcome grade for the completed checkpoint
 - `outputs/council-live-trace-summary.md`: reviewer-friendly summary generated from the trace
 
+## Harder Frontier Evidence
+
+The current high-risk push is `receipt-total`, a coordinated money/receipt repair where the live
+local model is not handed a target file or patch. These raw traces are intentionally less polished
+than the passing flagship run because they drove architectural hardening:
+
+- `outputs/council-receipt-guarded-live7-trace.jsonl`: unedited live trace showing provider
+  sanitization, isolated investigators, a repair worker, `code.import_graph`, a forced read of
+  `money.py`, semantic context compaction, and an unsuccessful candidate.
+- `outputs/council-receipt-guarded-live7-trace-summary.md`: generated summary of that frontier run.
+
+The important evidence is behavioral: earlier receipt attempts edited protected tests or looped on
+`receipt.py`; the hardened planner now blocks test edits, removes model-invented OpenAI fallback
+providers, composes import-graph output into the next `fs.read_text`, and preserves file/test/import
+facts through compaction. The remaining frontier is synthesis quality for the local 7B model on the
+multi-file repair, not orchestration or evidence routing.
+
 Repeatable benchmark evidence:
 
 - `outputs/repair-suite-report.md`: 4/4 benchmark repair scenarios passed
@@ -85,7 +102,8 @@ repoagent trace-summary --trace outputs/council-live-trace.jsonl `
 - **Real subagents:** investigators, repair workers, and verifiers each receive isolated state,
   copied workspaces, scoped registries, distinct session IDs, and return structured results.
 - **Long horizon:** the live parent completed 30 calls while compacting observations into durable
-  working memory and resolving later tool inputs from the artifact store.
+  working memory and resolving later tool inputs from the artifact store. The frontier receipt runs
+  additionally preserve semantic file excerpts, test failures, and import edges through compaction.
 - **Production scaffolding:** JSONL observability, typed errors, exponential-backoff retries,
   external-call rate limiting, hash-preconditioned parent mutation, durable atomic checkpoints,
   outcome evaluation, trace summarization, and unit/integration tests.

@@ -7,7 +7,7 @@ import re
 
 from repoagent.errors import ToolValidationError
 from repoagent.registry import ToolRegistry, ToolSpec
-from repoagent.tools.base import ToolContext, read_text_lossy, relpath, sha256_file
+from repoagent.tools.base import ToolContext, read_text_lossy, relpath, sha256_file, text_files
 
 
 def _schema(**properties: str) -> dict[str, object]:
@@ -113,7 +113,15 @@ def replace_function_body(ctx: ToolContext) -> dict[str, object]:
     lines = text.splitlines()
     start = _find_function_start(lines, function_name)
     if start is None:
-        raise ToolValidationError(f"function not found: {function_name}")
+        raise ToolValidationError(
+            f"function not found: {function_name}",
+            details={
+                "path": relpath(ctx.root, path),
+                "function_name": function_name,
+                "available_functions": _function_names(lines),
+                "repo_candidates": _repo_function_candidates(ctx.root, function_name),
+            },
+        )
     indent = len(lines[start]) - len(lines[start].lstrip())
     body_start = start + 1
     body_end = body_start
@@ -243,6 +251,12 @@ def apply_candidate(ctx: ToolContext) -> dict[str, object]:
     original_hashes = dict(candidate.get("original_hashes", {}))
     if not changed_files:
         raise ToolValidationError("candidate contains no changed files")
+    protected_paths = [path for path in changed_files if _is_test_path(path)]
+    if protected_paths:
+        raise ToolValidationError(
+            "candidate attempts to modify protected test files",
+            details={"protected_paths": sorted(protected_paths)},
+        )
     mismatches = []
     for relative, expected_hash in original_hashes.items():
         path = ctx.path(str(relative))
@@ -278,6 +292,28 @@ def _find_function_start(lines: list[str], function_name: str) -> int | None:
     return None
 
 
+def _function_names(lines: list[str]) -> list[str]:
+    names = []
+    pattern = re.compile(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+    for line in lines:
+        match = pattern.match(line)
+        if match:
+            names.append(match.group(1))
+    return names[:40]
+
+
+def _repo_function_candidates(root, function_name: str) -> list[dict[str, object]]:
+    candidates = []
+    for path in text_files(root, limit=500):
+        if path.suffix != ".py":
+            continue
+        lines = read_text_lossy(path, limit_chars=200_000).splitlines()
+        start = _find_function_start(lines, function_name)
+        if start is not None:
+            candidates.append({"path": relpath(root, path), "line": start + 1})
+    return candidates[:20]
+
+
 def _unified_diff(before: str, after: str, path: str) -> str:
     return "\n".join(
         difflib.unified_diff(
@@ -287,4 +323,20 @@ def _unified_diff(before: str, after: str, path: str) -> str:
             tofile=f"b/{path}",
             lineterm="",
         )
+    )
+
+
+def _is_test_path(path: object) -> bool:
+    if not path:
+        return False
+    normalized = str(path).replace("\\", "/").lower()
+    name = normalized.rsplit("/", 1)[-1]
+    return (
+        "/tests/" in f"/{normalized}"
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith(".test.js")
+        or name.endswith(".test.ts")
+        or name.endswith(".spec.js")
+        or name.endswith(".spec.ts")
     )

@@ -2,54 +2,41 @@
 
 ## What I Built
 
-RepoAgent is an autonomous repository-repair council. I chose repository repair because it admits
-depth across every property in the brief without making those properties ornamental. The lead model
-receives a broken repository and a solution-free objective. It selects from 84 registry tools across
-10 namespaces, gathers evidence, and delegates two independent investigators. Repair workers then
-operate in copied workspaces with isolated state and scoped tools. Successful candidates go to
-separate adversarial verifier sessions. The parent ranks candidates from test outcomes and verifier
-verdicts, audits the winner, and applies it only with original-file hash preconditions.
+RepoAgent is a production-shaped autonomous repository-repair council. The lead model receives a
+broken repository and a solution-free objective, selects from 84 tools across 10 namespaces, gathers
+evidence, launches isolated investigators and repair workers in copied workspaces, sends candidates
+to adversarial verifiers, ranks by environment outcomes, audits the winner, and applies only with
+hash preconditions. The runtime owns typed errors, retries with exponential backoff, external-call
+rate limiting, JSONL tracing, artifact references, durable checkpoints, and context compaction.
 
-The runtime is provider-neutral and production-shaped, not production-grade: searchable tool metadata
-rather than manual dispatch, typed errors, retries with exponential backoff, rate limiting for
-external tools, JSONL observability, structured artifact references, bounded context compaction, and
-durable checkpoints. Checkpoint loading chooses the newest valid atomic-write candidate, so a
-completed tool call survives even if Windows blocks the final rename. Benchmark replay planners
-exist as regression scaffolding; the flagship claim is the live local-model council.
-
-The checked-in Ollama trace is the primary evidence. With no target-file or patch hint, the parent
-completed 30 tool calls. It launched two investigators, attempted six isolated repair candidates,
-found two independently passing candidates, obtained two adversarial approvals, ranked and audited a
-winner, applied it to the parent, and passed final tests and lint. Across parent and subagent
-contexts, the trace contains 146 successful tool executions and 15 context compactions. The
-machine outcome grader reports PASS. The trace is intentionally unedited: failed repairs, malformed
-model selections, escalation to the stronger model, interruptions, and recovery remain visible.
-After the live run, I added a trace-summary command for reviewer inspection and expanded the
-repeatable repair suite to four scenarios, including a coordinated two-file money/receipt repair.
+The strongest completed evidence is the checked-in council run that reaches final passing tests and
+lint with 30 parent calls, 146 successful tool executions across parent/subagents, two successful
+repair candidates, two verifier approvals, and 15 context compactions. The harder current frontier
+is the `receipt-total` live run family: the local model initially edited tests or looped on one file;
+trace-driven hardening now protects tests, sanitizes hallucinated provider args, follows
+`code.import_graph` into `money.py`, preserves semantic file/test/import evidence through compaction,
+and finishes cleanly after optional invalid tool chatter. The frontier still exposes synthesis limits
+for the local 7B model on the multi-file repair.
 
 ## What I Cut
 
-I cut container or VM isolation for untrusted repository execution, distributed workers, an
-interactive trace replay UI, hosted-provider credentials, semantic merge handling for arbitrary
-multi-file edits, and broad live-model benchmarking. The included outcome harness can run multiple
-scenarios and trials, but I did not spend the window manufacturing a large benchmark result from slow
-local inference. The completed live run, failure modes, recovery behavior, and harder benchmark suite
-are the deeper artifact.
+I cut OS-level sandboxing, distributed workers, a trace UI, broad live benchmarking, hosted-provider
+credentials, semantic merge support for arbitrary edits, and parallel candidate execution. The
+included benchmark replay suite is useful regression scaffolding, but the flagship claim is the live
+hierarchical agent and the raw traces, including the failed candidates and guardrail revisions.
 
 ## With More Time
 
-I would first add OS-level sandboxing and resource budgets, then run repeated council-versus-single-
+I would add container isolation and resource budgets first, then run repeated council-versus-single
 agent trials across larger real repositories. Next I would add verifier-authored counter-tests,
-confidence calibration from historical outcomes, parallel worker execution, and an operator trace UI
-that can replay decisions from checkpointed artifacts.
+confidence calibration from historical outcomes, parallel workers, and a browser trace viewer that
+can replay decisions from checkpointed artifacts.
 
 ## Decision I Would Defend
 
-I would defend **isolated speculative repair followed by outcome-based selection before parent
-mutation** over allowing one capable agent to edit the parent repository directly. Direct editing is
-faster and cheaper, and a reasonable engineer might choose it. I chose the council because autonomy
-in production needs a containment boundary and a falsification path. Workers can fail creatively
-without corrupting the parent; verifiers judge the actual candidate in fresh workspaces; ranking
-consumes structured test evidence; and the final apply is both audited and hash-guarded. This costs
-more inference, but it turns model disagreement and failure into usable evidence instead of hidden
-risk.
+I would defend isolated speculative repair plus outcome-based council selection over letting one
+agent edit the parent directly. Direct editing is cheaper and a reasonable engineer might choose it.
+I chose the council because production autonomy needs containment and falsification: workers can
+fail in copies, verifiers judge concrete patches in fresh workspaces, ranking consumes structured
+test evidence, and final apply is audited and hash-guarded. The cost is more inference; the benefit
+is that model disagreement and failure become inspectable evidence instead of hidden risk.

@@ -15,6 +15,30 @@ from repoagent.errors import ToolExecutionError, ToolValidationError
 from repoagent.schema import AgentState, ToolCall, ToolManifestEntry
 
 
+SOURCE_FILE_SUFFIXES = {
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cs",
+    ".go",
+    ".h",
+    ".hpp",
+    ".java",
+    ".js",
+    ".jsx",
+    ".kt",
+    ".php",
+    ".py",
+    ".rb",
+    ".rs",
+    ".scala",
+    ".sh",
+    ".swift",
+    ".ts",
+    ".tsx",
+}
+
+
 class ModelAdapter(Protocol):
     def next_call(
         self,
@@ -123,6 +147,9 @@ class OpenAICompatiblePlanner:
     pre_mutation_required_tools: tuple[str, ...] = ()
     max_evidence_steps_before_mutation: int | None = None
     post_mutation_tool_names: tuple[str, ...] = ()
+    protect_test_files_from_mutation: bool = False
+    require_source_read_before_mutation: bool = False
+    require_imported_source_read_before_mutation: bool = False
     request_max_attempts: int = 3
     request_base_delay_seconds: float = 0.5
     repair_target_file: str | None = None
@@ -203,14 +230,17 @@ class OpenAICompatiblePlanner:
                             "called": len(state.result_ids_by_tool.get(name, [])),
                         },
                     )
-                progress_error = self._repair_progress_error(state, name)
-                if progress_error:
-                    raise ToolValidationError(progress_error, details={"tool": name})
                 arguments = self._complete_repair_arguments(
                     state,
                     name,
                     self._selection_arguments(selection),
                 )
+                progress_error = self._repair_progress_error(state, name, arguments)
+                if progress_error:
+                    raise ToolValidationError(
+                        progress_error,
+                        details={"tool": name, "arguments": arguments},
+                    )
                 missing_arguments = [
                     argument
                     for argument in self.required_arguments_by_tool.get(name, ())
@@ -258,6 +288,18 @@ class OpenAICompatiblePlanner:
                     f"{attempt} was invalid: {exc}.{detail_text} Valid tool names are: "
                     + ", ".join(sorted(tool_names))
                 )
+        if not self._missing_required_tools(state):
+            self._trace_events.append(
+                {
+                    "attempt": self.max_selection_attempts,
+                    "finish": True,
+                    "reason": (
+                        "model exhausted invalid optional selections after required "
+                        "evidence was collected"
+                    ),
+                }
+            )
+            return None
         raise ToolValidationError(
             "model did not return a valid tool call after retries",
             details={"attempts": self.max_selection_attempts, "last_error": corrections[-1] if corrections else ""},
@@ -341,7 +383,12 @@ class OpenAICompatiblePlanner:
                 with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                     response_payload = json.loads(response.read().decode("utf-8"))
                 break
-            except (TimeoutError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            except (
+                ConnectionError,
+                TimeoutError,
+                urllib.error.URLError,
+                json.JSONDecodeError,
+            ) as exc:
                 last_error = exc
                 if request_attempt >= self.request_max_attempts:
                     raise ToolExecutionError(
@@ -590,6 +637,18 @@ class OpenAICompatiblePlanner:
         bounded_hints: list[str] = []
         mutation_count = self._effective_mutation_count(state)
         mutation_seen = mutation_count > 0
+        if self.require_source_read_before_mutation and not self._source_read_seen(state):
+            bounded_hints.append(
+                "Read at least one non-test implementation source file before any mutation. "
+                "Tests are evidence; do not edit test files to make failures disappear."
+            )
+        unread_imports = self._unread_local_import_paths(state)
+        if self.require_imported_source_read_before_mutation and unread_imports:
+            bounded_hints.append(
+                "Read local implementation imports discovered by code.import_graph before editing: "
+                + ", ".join(unread_imports[:4])
+                + "."
+            )
         if (
             self.max_evidence_steps_before_mutation is not None
             and state.step >= self.max_evidence_steps_before_mutation
@@ -686,7 +745,13 @@ class OpenAICompatiblePlanner:
             hints.append("Build the repair report from composed evidence.")
         return bounded_hints + hints
 
-    def _repair_progress_error(self, state: AgentState, name: str) -> str | None:
+    def _repair_progress_error(
+        self,
+        state: AgentState,
+        name: str,
+        arguments: dict[str, object] | None = None,
+    ) -> str | None:
+        arguments = arguments or {}
         prerequisites = self.repeat_tool_prerequisites.get(name, ())
         if state.result_ids_by_tool.get(name) and prerequisites:
             if not any(state.result_ids_by_tool.get(tool_name) for tool_name in prerequisites):
@@ -694,6 +759,45 @@ class OpenAICompatiblePlanner:
                     f"a repeated {name} call requires prior evidence from one of: "
                     + ", ".join(prerequisites)
                 )
+        if (
+            name == "fs.read_text"
+            and self.require_source_read_before_mutation
+            and not self._source_read_seen(state)
+            and self._test_read_seen(state)
+            and self._is_test_path(arguments.get("path"))
+        ):
+            return "test evidence is already read; read a non-test implementation source file next"
+        unread_imports = self._unread_local_import_paths(state)
+        if self.require_imported_source_read_before_mutation and unread_imports:
+            if name == "fs.read_text" and arguments:
+                selected_path = self._normalize_path(arguments.get("path"))
+                unread_normalized = {self._normalize_path(path) for path in unread_imports}
+                if selected_path and selected_path not in unread_normalized:
+                    return (
+                        "read local imports discovered by code.import_graph before more source reads: "
+                        + ", ".join(unread_imports[:4])
+                    )
+            if name in self.mutation_tool_names:
+                return (
+                    "read local imports discovered by code.import_graph before mutating code: "
+                    + ", ".join(unread_imports[:4])
+                )
+        if name in self.mutation_tool_names:
+            missing_pre_mutation = tuple(
+                tool_name
+                for tool_name in self.pre_mutation_required_tools
+                if not state.result_ids_by_tool.get(tool_name)
+            )
+            if missing_pre_mutation:
+                return (
+                    "gather required pre-mutation evidence before editing: "
+                    + ", ".join(missing_pre_mutation)
+                )
+            selected_path = arguments.get("path")
+            if self.protect_test_files_from_mutation and self._is_test_path(selected_path):
+                return "test files are protected evidence; repair implementation files instead"
+            if self.require_source_read_before_mutation and not self._source_read_seen(state):
+                return "read a non-test implementation source file before mutating code"
         mutation_count = self._effective_mutation_count(state)
         mutation_seen = mutation_count > 0
         if (
@@ -707,6 +811,8 @@ class OpenAICompatiblePlanner:
                 if not state.result_ids_by_tool.get(tool_name)
             )
             allowed = set(self.mutation_tool_names) | set(missing_pre_mutation)
+            if self.require_source_read_before_mutation and not self._source_read_seen(state):
+                allowed.add("fs.read_text")
             if name not in allowed:
                 return (
                     "bounded evidence budget exhausted; gather only missing required evidence or "
@@ -790,9 +896,14 @@ class OpenAICompatiblePlanner:
         name: str,
         arguments: dict[str, object],
     ) -> dict[str, object]:
-        if not self.repair_target_file:
-            return arguments
         args = dict(arguments)
+        if name == "fs.read_text" and self.require_imported_source_read_before_mutation:
+            import_path = self._next_unread_local_import_path(state)
+            if import_path:
+                args["path"] = import_path
+                return args
+        if not self.repair_target_file:
+            return args
         if name == "fs.tree":
             args.setdefault("path", ".")
             args.setdefault("limit", 120)
@@ -880,6 +991,87 @@ class OpenAICompatiblePlanner:
             if str(output.get("path")) == path:
                 return True
         return False
+
+    def _source_read_seen(self, state: AgentState) -> bool:
+        return any(
+            self._is_source_path(state.outputs_by_result_id.get(result_id, {}).get("path"))
+            for result_id in state.result_ids_by_tool.get("fs.read_text", [])
+        )
+
+    def _read_source_paths(self, state: AgentState) -> set[str]:
+        return {
+            self._normalize_path(path)
+            for result_id in state.result_ids_by_tool.get("fs.read_text", [])
+            if self._is_source_path(path := state.outputs_by_result_id.get(result_id, {}).get("path"))
+        }
+
+    def _unread_local_import_paths(self, state: AgentState) -> list[str]:
+        read_paths = self._read_source_paths(state)
+        if not read_paths:
+            return []
+        missing: set[str] = set()
+        original_by_normalized: dict[str, str] = {}
+        for result_id in state.result_ids_by_tool.get("code.import_graph", []):
+            output = state.outputs_by_result_id.get(result_id, {})
+            local_imports = output.get("local_imports", {})
+            if not isinstance(local_imports, dict):
+                continue
+            for importer, imports in local_imports.items():
+                if self._normalize_path(importer) not in read_paths or not isinstance(imports, list):
+                    continue
+                for local_import in imports:
+                    if not isinstance(local_import, dict):
+                        continue
+                    imported_path = local_import.get("path")
+                    normalized = self._normalize_path(imported_path)
+                    if (
+                        not normalized
+                        or normalized in read_paths
+                        or not self._is_source_path(imported_path)
+                    ):
+                        continue
+                    missing.add(normalized)
+                    original_by_normalized[normalized] = str(imported_path)
+        return [original_by_normalized[path] for path in sorted(missing)]
+
+    def _next_unread_local_import_path(self, state: AgentState) -> str | None:
+        unread = self._unread_local_import_paths(state)
+        return unread[0] if unread else None
+
+    def _test_read_seen(self, state: AgentState) -> bool:
+        return any(
+            self._is_test_path(state.outputs_by_result_id.get(result_id, {}).get("path"))
+            for result_id in state.result_ids_by_tool.get("fs.read_text", [])
+        )
+
+    @staticmethod
+    def _normalize_path(path: object) -> str:
+        if not path:
+            return ""
+        return str(path).replace("\\", "/").lstrip("./").lower()
+
+    @staticmethod
+    def _is_source_path(path: object) -> bool:
+        if not path or OpenAICompatiblePlanner._is_test_path(path):
+            return False
+        normalized = str(path).replace("\\", "/").lower()
+        return any(normalized.endswith(suffix) for suffix in SOURCE_FILE_SUFFIXES)
+
+    @staticmethod
+    def _is_test_path(path: object) -> bool:
+        if not path:
+            return False
+        normalized = str(path).replace("\\", "/").lower()
+        name = normalized.rsplit("/", 1)[-1]
+        return (
+            "/tests/" in f"/{normalized}"
+            or name.startswith("test_")
+            or name.endswith("_test.py")
+            or name.endswith(".test.js")
+            or name.endswith(".test.ts")
+            or name.endswith(".spec.js")
+            or name.endswith(".spec.ts")
+        )
 
     def _next_repair_read_path(self, state: AgentState) -> str:
         if self.repair_target_file and not self._path_tool_seen(state, "fs.read_text", self.repair_target_file):
@@ -1102,7 +1294,13 @@ class RepairCouncilPlanner(OpenAICompatiblePlanner):
             return observed >= required
         return observed >= 1
 
-    def _repair_progress_error(self, state: AgentState, name: str) -> str | None:
+    def _repair_progress_error(
+        self,
+        state: AgentState,
+        name: str,
+        arguments: dict[str, object] | None = None,
+    ) -> str | None:
+        _ = arguments
         called = state.result_ids_by_tool
         tests = len(called.get("quality.run_tests", []))
         investigations = len(called.get("subagent.investigate_failure", []))
@@ -1203,6 +1401,7 @@ class RepairCouncilPlanner(OpenAICompatiblePlanner):
         return args
 
     def _add_model_connection(self, args: dict[str, object]) -> None:
+        args.pop("fallback_model", None)
         args["model"] = self.delegate_model or self.model
         if self.delegate_model and self.delegate_model != self.model:
             args["fallback_model"] = self.model

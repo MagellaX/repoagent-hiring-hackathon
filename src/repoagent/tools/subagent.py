@@ -177,6 +177,7 @@ def investigate_failure(ctx: ToolContext) -> dict[str, object]:
                 "fs.read_text",
                 "fs.search_text",
                 "code.api_surface",
+                "code.import_graph",
                 "code.summarize_file",
                 "code.extract_symbols",
                 "code.complexity_estimate",
@@ -240,9 +241,13 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
                 "tests and repository evidence, author the smallest correct code change yourself, "
                 "and run tests after editing. You may use patch.replace_function_body when changing "
                 "one Python function; its body argument contains only body statements, never the def "
-                "line. Use fs.write_text for other minimal edits. Do not finish until "
-                "you have read the relevant source and run tests before and after your attempted "
-                "repair. If a tool is no longer listed, choose a different currently listed tool."
+                "line. Use fs.write_text for other minimal implementation edits. Tests are protected "
+                "evidence: do not edit test files, assertions, or fixtures to make failures disappear. "
+                "Before any edit, read the test file and at least one non-test source file imported "
+                "or exercised by the tests, then use code.import_graph to follow local imports to "
+                "additional implementation files before choosing a patch target. Do not finish until "
+                "you have run tests before and after your attempted repair. If a tool is no longer "
+                "listed, choose a different currently listed tool."
             ),
             focus_tool_names=(
                 "repo.detect",
@@ -252,6 +257,7 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
                 "fs.search_text",
                 "fs.write_text",
                 "code.api_surface",
+                "code.import_graph",
                 "code.summarize_file",
                 "code.extract_symbols",
                 "code.complexity_estimate",
@@ -263,19 +269,22 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
                 "patch.replace_function_body",
                 "patch.diff_file",
             ),
-            required_tool_counts={"quality.run_tests": 2, "fs.read_text": 1},
+            required_tool_counts={"quality.run_tests": 1, "fs.read_text": 1, "code.import_graph": 1},
             repeat_tool_limits={
                 "quality.run_tests": 7,
-                "fs.read_text": 4,
+                "fs.read_text": 8,
                 "fs.write_text": 3,
                 "patch.replace_function_body": 3,
             },
-            max_tool_calls_before_finish=16,
+            max_tool_calls_before_finish=20,
             use_default_repair_hints=False,
             mutation_tool_names=("patch.replace_function_body", "fs.write_text"),
-            pre_mutation_required_tools=("quality.run_tests", "fs.read_text"),
-            max_evidence_steps_before_mutation=7,
+            pre_mutation_required_tools=("quality.run_tests", "fs.read_text", "code.import_graph"),
+            max_evidence_steps_before_mutation=9,
             fallback_after_repair_failures=1,
+            protect_test_files_from_mutation=True,
+            require_source_read_before_mutation=True,
+            require_imported_source_read_before_mutation=True,
             post_mutation_tool_names=(
                 "quality.run_tests",
                 "quality.run_lint_python",
@@ -315,6 +324,14 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
         state = runtime.run(objective)
         final_tests = _quality_output(workspace, run_tests, {"args": ["-q"], "timeout_seconds": 60})
         changes = _workspace_changes(ctx.root, workspace)
+        protected_changed_files = _protected_test_paths(changes["changed_files"])
+        rejection_reasons = []
+        if final_tests.get("returncode") != 0:
+            rejection_reasons.append("candidate tests failed")
+        if not changes["changed_files"]:
+            rejection_reasons.append("candidate made no changes")
+        if protected_changed_files:
+            rejection_reasons.append("candidate modified protected test files")
         return {
             "candidate_id": candidate_id,
             "subagent_session_id": state.session_id,
@@ -326,7 +343,10 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
             "tests_before": baseline,
             "tests_after": final_tests,
             **changes,
-            "successful": final_tests.get("returncode") == 0 and bool(changes["changed_files"]),
+            "protected_changed_files": protected_changed_files,
+            "source_changed_files": _source_paths(changes["changed_files"]),
+            "rejection_reasons": rejection_reasons,
+            "successful": not rejection_reasons,
             "worker_evidence": _compact_evidence(state),
         }
 
@@ -391,10 +411,21 @@ def verify_candidate(ctx: ToolContext) -> dict[str, object]:
         tests = _quality_output(workspace, run_tests, {"args": ["-q"], "timeout_seconds": 60})
         lint = _quality_output(workspace, run_lint_python, {})
         scan = _quality_output(workspace, static_scan, {})
+        protected_changed_files = _protected_test_paths(candidate.get("changed_files", {}))
+        rejection_reasons = []
+        if tests.get("returncode") != 0:
+            rejection_reasons.append("verification tests failed")
+        if lint.get("ok") is not True:
+            rejection_reasons.append("verification lint failed")
+        if int(scan.get("count", 0)) != 0:
+            rejection_reasons.append("verification static scan found issues")
+        if protected_changed_files:
+            rejection_reasons.append("candidate modified protected test files")
         approved = (
             tests.get("returncode") == 0
             and lint.get("ok") is True
             and int(scan.get("count", 0)) == 0
+            and not protected_changed_files
         )
         return {
             "candidate_id": candidate.get("candidate_id"),
@@ -408,6 +439,8 @@ def verify_candidate(ctx: ToolContext) -> dict[str, object]:
             "tests": tests,
             "lint": lint,
             "static_scan": scan,
+            "protected_changed_files": protected_changed_files,
+            "rejection_reasons": rejection_reasons,
             "approved": approved,
             "verifier_evidence": _compact_evidence(state),
         }
@@ -492,6 +525,9 @@ def _live_planner(
     max_evidence_steps_before_mutation: int | None = None,
     fallback_after_repair_failures: int | None = None,
     post_mutation_tool_names: tuple[str, ...] = (),
+    protect_test_files_from_mutation: bool = False,
+    require_source_read_before_mutation: bool = False,
+    require_imported_source_read_before_mutation: bool = False,
 ) -> OpenAICompatiblePlanner:
     return OpenAICompatiblePlanner(
         model=str(ctx.args.get("model", "qwen2.5-coder:7b")),
@@ -517,6 +553,9 @@ def _live_planner(
         pre_mutation_required_tools=pre_mutation_required_tools,
         max_evidence_steps_before_mutation=max_evidence_steps_before_mutation,
         post_mutation_tool_names=post_mutation_tool_names,
+        protect_test_files_from_mutation=protect_test_files_from_mutation,
+        require_source_read_before_mutation=require_source_read_before_mutation,
+        require_imported_source_read_before_mutation=require_imported_source_read_before_mutation,
         allow_repeated_tools=("quality.run_tests", "fs.read_text", *mutation_tool_names),
     )
 
@@ -533,6 +572,7 @@ def _live_investigator_registry() -> ToolRegistry:
             "fs.read_text",
             "fs.search_text",
             "code.api_surface",
+            "code.import_graph",
             "code.summarize_file",
             "code.extract_symbols",
             "code.complexity_estimate",
@@ -557,6 +597,7 @@ def _live_worker_registry() -> ToolRegistry:
             "fs.search_text",
             "fs.write_text",
             "code.api_surface",
+            "code.import_graph",
             "code.summarize_file",
             "code.extract_symbols",
             "code.complexity_estimate",
@@ -705,3 +746,62 @@ def _workspace_changes(source: Path, workspace: Path) -> dict[str, object]:
         "diff": "\n".join(diffs),
         "patch_lines": patch_lines,
     }
+
+
+def _protected_test_paths(changed_files: object) -> list[str]:
+    if not isinstance(changed_files, dict):
+        return []
+    return sorted(path for path in changed_files if _is_test_path(path))
+
+
+def _source_paths(changed_files: object) -> list[str]:
+    if not isinstance(changed_files, dict):
+        return []
+    return sorted(path for path in changed_files if _is_source_path(path))
+
+
+def _is_source_path(path: object) -> bool:
+    if not path or _is_test_path(path):
+        return False
+    normalized = str(path).replace("\\", "/").lower()
+    return any(
+        normalized.endswith(suffix)
+        for suffix in (
+            ".c",
+            ".cc",
+            ".cpp",
+            ".cs",
+            ".go",
+            ".h",
+            ".hpp",
+            ".java",
+            ".js",
+            ".jsx",
+            ".kt",
+            ".php",
+            ".py",
+            ".rb",
+            ".rs",
+            ".scala",
+            ".sh",
+            ".swift",
+            ".ts",
+            ".tsx",
+        )
+    )
+
+
+def _is_test_path(path: object) -> bool:
+    if not path:
+        return False
+    normalized = str(path).replace("\\", "/").lower()
+    name = normalized.rsplit("/", 1)[-1]
+    return (
+        "/tests/" in f"/{normalized}"
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith(".test.js")
+        or name.endswith(".test.ts")
+        or name.endswith(".spec.js")
+        or name.endswith(".spec.ts")
+    )

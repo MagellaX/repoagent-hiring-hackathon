@@ -1,6 +1,9 @@
 from pathlib import Path
 
+import pytest
+
 from repoagent.artifacts import ArtifactStore
+from repoagent.errors import ToolValidationError
 from repoagent.models import OpenAICompatiblePlanner, RepairCouncilPlanner
 from repoagent.observability import JsonlTracer
 from repoagent.schema import AgentState
@@ -60,6 +63,36 @@ def test_council_ranks_audits_and_applies_verified_candidate(tmp_path: Path):
     assert "fixed" in target.read_text(encoding="utf-8")
 
 
+def test_council_rejects_test_edit_candidates(tmp_path: Path):
+    test_file = tmp_path / "test_module.py"
+    test_file.write_text("def test_value():\n    assert value() == 'fixed'\n", encoding="utf-8")
+    original_hash = sha256_file(test_file)
+    candidate = {
+        "candidate_id": "test-editor",
+        "changed_files": {"test_module.py": "def test_value():\n    assert value() == 'broken'\n"},
+        "original_hashes": {"test_module.py": original_hash},
+        "tests_after": {"returncode": 0},
+        "successful": True,
+        "patch_lines": 2,
+    }
+
+    decision = rank_candidates(
+        _context(
+            tmp_path,
+            {
+                "candidates": [candidate],
+                "verifications": [{"candidate_id": "test-editor", "approved": True}],
+            },
+        )
+    )
+    audit = audit_decision(_context(tmp_path, {"decision": decision}))
+
+    assert audit["approved"] is False
+    assert audit["checks"]["candidate_left_tests_unchanged"] is False
+    with pytest.raises(ToolValidationError, match="protected test files"):
+        apply_candidate(_context(tmp_path, {"candidate": candidate}))
+
+
 def test_council_report_removes_trailing_whitespace_from_patch(tmp_path: Path):
     report = build_council(
         _context(
@@ -95,6 +128,33 @@ def test_council_routes_delegates_to_role_model(tmp_path: Path):
 
     assert arguments["model"] == "fast-worker-model"
     assert arguments["max_tokens"] == 144
+
+
+def test_council_sanitizes_model_supplied_fallbacks(tmp_path: Path):
+    planner = RepairCouncilPlanner(model="local-lead", delegate_model="local-worker")
+    state = AgentState(objective="repair without hints", root=tmp_path)
+
+    arguments = planner._complete_repair_arguments(
+        state,
+        "subagent.repair_candidate",
+        {
+            "model": "gpt-4",
+            "base_url": "https://api.openai.com/v1",
+            "fallback_model": "gpt-3.5-turbo-instruct",
+            "timeout_seconds": 20,
+        },
+    )
+
+    assert arguments["model"] == "local-worker"
+    assert arguments["fallback_model"] == "local-lead"
+    assert arguments["base_url"] == planner.base_url
+
+
+def test_council_planner_progress_guard_accepts_completed_arguments(tmp_path: Path):
+    planner = RepairCouncilPlanner()
+    state = AgentState(objective="repair without hints", root=tmp_path)
+
+    assert planner._repair_progress_error(state, "repo.test_discovery", {}) is None
 
 
 def test_council_counts_only_outcome_successful_candidates(tmp_path: Path):
@@ -219,6 +279,94 @@ def test_worker_noop_mutation_does_not_advance_repair_stage(tmp_path: Path):
     assert planner._effective_mutation_count(state) == 0
     assert planner._repair_progress_error(state, "code.api_surface") is not None
     assert planner._repair_progress_error(state, "fs.write_text") is None
+
+
+def test_worker_requires_source_read_and_protects_tests_before_mutation(tmp_path: Path):
+    planner = OpenAICompatiblePlanner(
+        mutation_tool_names=("fs.write_text",),
+        require_source_read_before_mutation=True,
+        protect_test_files_from_mutation=True,
+    )
+    state = AgentState(objective="repair failing tests", root=tmp_path)
+    state.result_ids_by_tool["quality.run_tests"] = ["baseline"]
+    state.result_ids_by_tool["fs.read_text"] = ["test_read"]
+    state.outputs_by_result_id["test_read"] = {"path": "test_receipt.py"}
+
+    assert (
+        planner._repair_progress_error(
+            state,
+            "fs.read_text",
+            {"path": "test_receipt.py"},
+        )
+        == "test evidence is already read; read a non-test implementation source file next"
+    )
+    assert (
+        planner._repair_progress_error(state, "fs.write_text", {"path": "receipt.py", "text": ""})
+        == "read a non-test implementation source file before mutating code"
+    )
+    state.total_steps = 9
+    assert planner._repair_progress_error(state, "fs.read_text", {"path": "receipt.py"}) is None
+
+    state.result_ids_by_tool["fs.read_text"].append("source_read")
+    state.outputs_by_result_id["source_read"] = {"path": "receipt.py"}
+    assert (
+        planner._repair_progress_error(
+            state,
+            "fs.write_text",
+            {"path": "test_receipt.py", "text": ""},
+        )
+        == "test files are protected evidence; repair implementation files instead"
+    )
+    assert planner._repair_progress_error(state, "fs.write_text", {"path": "receipt.py", "text": ""}) is None
+
+
+def test_worker_follows_import_graph_before_mutation(tmp_path: Path):
+    planner = OpenAICompatiblePlanner(
+        mutation_tool_names=("fs.write_text",),
+        require_imported_source_read_before_mutation=True,
+    )
+    state = AgentState(objective="repair failing tests", root=tmp_path)
+    state.result_ids_by_tool["fs.read_text"] = ["receipt_read"]
+    state.outputs_by_result_id["receipt_read"] = {"path": "receipt.py"}
+    state.result_ids_by_tool["code.import_graph"] = ["graph"]
+    state.outputs_by_result_id["graph"] = {
+        "local_imports": {
+            "receipt.py": [
+                {
+                    "module": "money",
+                    "names": ["cents"],
+                    "path": "money.py",
+                }
+            ]
+        }
+    }
+
+    assert "money.py" in " ".join(planner._repair_progress_hints(state))
+    assert (
+        planner._complete_repair_arguments(
+            state,
+            "fs.read_text",
+            {"path": "receipt.py"},
+        )["path"]
+        == "money.py"
+    )
+    assert (
+        planner._repair_progress_error(
+            state,
+            "fs.write_text",
+            {"path": "receipt.py", "text": ""},
+        )
+        == "read local imports discovered by code.import_graph before mutating code: money.py"
+    )
+
+    state.result_ids_by_tool["fs.read_text"].append("money_read")
+    state.outputs_by_result_id["money_read"] = {"path": "money.py"}
+
+    assert planner._repair_progress_error(
+        state,
+        "fs.write_text",
+        {"path": "receipt.py", "text": ""},
+    ) is None
 
 
 def test_worker_escalates_model_after_failed_repair_outcome(tmp_path: Path):

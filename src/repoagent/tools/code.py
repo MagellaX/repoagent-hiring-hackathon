@@ -120,19 +120,55 @@ def detect_secrets(ctx: ToolContext) -> dict[str, object]:
 
 def import_graph(ctx: ToolContext) -> dict[str, object]:
     graph: dict[str, list[str]] = {}
-    for path in text_files(ctx.root):
+    local_imports: dict[str, list[dict[str, object]]] = {}
+    python_paths = [path for path in text_files(ctx.root) if path.suffix == ".py"]
+    local_modules = _local_python_modules(ctx, python_paths)
+    for path in python_paths:
         if path.suffix != ".py":
             continue
         tree = _parse(path)
         imports: list[str] = []
+        resolved: list[dict[str, object]] = []
         if tree:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
-                    imports.extend(alias.name for alias in node.names)
+                    for alias in node.names:
+                        imports.append(alias.name)
+                        local_path = local_modules.get(alias.name)
+                        if local_path:
+                            resolved.append(
+                                {"module": alias.name, "path": local_path, "names": []}
+                            )
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     imports.append(node.module)
+                    local_path = local_modules.get(node.module)
+                    if local_path:
+                        resolved.append(
+                            {
+                                "module": node.module,
+                                "path": local_path,
+                                "names": [alias.name for alias in node.names],
+                            }
+                        )
         graph[relpath(ctx.root, path)] = sorted(set(imports))
-    return {"imports": graph}
+        local_imports[relpath(ctx.root, path)] = sorted(
+            resolved,
+            key=lambda item: (str(item["path"]), str(item["module"])),
+        )
+    return {"imports": graph, "local_imports": local_imports}
+
+
+def _local_python_modules(ctx: ToolContext, paths) -> dict[str, str]:
+    modules: dict[str, str] = {}
+    for path in paths:
+        relative = relpath(ctx.root, path).replace("\\", "/")
+        if not relative.endswith(".py"):
+            continue
+        module = relative[:-3].replace("/", ".")
+        if module.endswith(".__init__"):
+            module = module[: -len(".__init__")]
+        modules[module] = relative
+    return modules
 
 
 def dead_code_hints(ctx: ToolContext) -> dict[str, object]:

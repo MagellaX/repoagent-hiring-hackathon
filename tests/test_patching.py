@@ -1,6 +1,9 @@
 from pathlib import Path
 
+import pytest
+
 from repoagent.artifacts import ArtifactStore
+from repoagent.errors import ToolValidationError
 from repoagent.observability import JsonlTracer
 from repoagent.tools.base import ToolContext
 from repoagent.tools.patching import (
@@ -93,3 +96,25 @@ def test_rollback_restores_snapshot_when_tests_fail(tmp_path: Path):
 
     assert rollback["restored"] is True
     assert "before" in target.read_text(encoding="utf-8")
+
+
+def test_replace_function_body_reports_repo_candidates(tmp_path: Path):
+    (tmp_path / "receipt.py").write_text("def receipt_total(lines):\n    return 0\n", encoding="utf-8")
+    (tmp_path / "money.py").write_text("def cents(amount):\n    return 0\n", encoding="utf-8")
+    context = ToolContext(
+        root=tmp_path,
+        args={
+            "path": "receipt.py",
+            "function_name": "cents",
+            "body": "return 1",
+        },
+        artifacts=ArtifactStore(),
+        tracer=JsonlTracer(),
+        session_id="test",
+    )
+
+    with pytest.raises(ToolValidationError) as exc_info:
+        replace_function_body(context)
+
+    assert exc_info.value.details["available_functions"] == ["receipt_total"]
+    assert exc_info.value.details["repo_candidates"] == [{"path": "money.py", "line": 1}]

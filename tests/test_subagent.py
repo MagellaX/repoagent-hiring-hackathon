@@ -1,11 +1,14 @@
 from pathlib import Path
 
+from repoagent.artifacts import ArtifactStore
 from repoagent.eval import prepare_sample_repo
 from repoagent.models import ModelAdapter
 from repoagent.observability import JsonlTracer
 from repoagent.runtime import AgentRuntime
 from repoagent.schema import AgentConfig, AgentState, ToolCall, ToolManifestEntry
 from repoagent.tools import build_registry
+from repoagent.tools.base import ToolContext
+from repoagent.tools.subagent import _live_planner
 
 
 class SubagentOnlyPlanner(ModelAdapter):
@@ -34,3 +37,29 @@ def test_subagent_runs_with_isolated_scoped_context(tmp_path: Path):
     assert output["tool_calls"] >= 4
     assert output["scoped_tool_count"] < len(build_registry().all())
     assert output["findings"]
+
+
+def test_live_planner_accepts_repair_guard_options(tmp_path: Path):
+    planner = _live_planner(
+        ToolContext(
+            root=tmp_path,
+            args={},
+            artifacts=ArtifactStore(),
+            tracer=JsonlTracer(),
+            session_id="test",
+        ),
+        role_instructions="repair",
+        focus_tool_names=("fs.read_text", "fs.write_text"),
+        required_tool_counts={},
+        repeat_tool_limits={},
+        max_tool_calls_before_finish=3,
+        required_arguments_by_tool={},
+        mutation_tool_names=("fs.write_text",),
+        protect_test_files_from_mutation=True,
+        require_source_read_before_mutation=True,
+        require_imported_source_read_before_mutation=True,
+    )
+
+    assert planner.protect_test_files_from_mutation is True
+    assert planner.require_source_read_before_mutation is True
+    assert planner.require_imported_source_read_before_mutation is True

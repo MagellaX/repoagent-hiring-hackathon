@@ -56,8 +56,12 @@ def rank_candidates(ctx: ToolContext) -> dict[str, object]:
         verification = verification_by_candidate.get(candidate_id, {})
         tests_after = dict(candidate.get("tests_after", {}))
         changed_files = dict(candidate.get("changed_files", {}))
+        protected_changed_files = _protected_test_paths(changed_files)
         score = 0
         reasons = []
+        if candidate.get("successful") is False:
+            score -= 80
+            reasons.append("candidate marked itself unsuccessful")
         if tests_after.get("returncode") == 0:
             score += 100
             reasons.append("candidate tests passed")
@@ -77,6 +81,9 @@ def rank_candidates(ctx: ToolContext) -> dict[str, object]:
         else:
             score -= 50
             reasons.append("candidate made no changes")
+        if protected_changed_files:
+            score -= 200
+            reasons.append("candidate changed protected test files")
         scoreboard.append(
             {
                 "candidate_id": candidate_id,
@@ -105,16 +112,42 @@ def audit_decision(ctx: ToolContext) -> dict[str, object]:
     verification = dict(decision.get("selected_verification", {}))
     tests_after = dict(candidate.get("tests_after", {}))
     changed_files = dict(candidate.get("changed_files", {}))
+    protected_changed_files = _protected_test_paths(changed_files)
     checks = {
         "candidate_selected": bool(candidate),
+        "candidate_marked_successful": candidate.get("successful") is not False,
         "candidate_tests_passed": tests_after.get("returncode") == 0,
         "candidate_changed_files": bool(changed_files),
+        "candidate_left_tests_unchanged": not protected_changed_files,
         "independent_verifier_approved": verification.get("approved") is True,
     }
     approved = all(checks.values())
     return {
         "approved": approved,
         "checks": checks,
+        "protected_changed_files": protected_changed_files,
         "selected_candidate_id": candidate.get("candidate_id"),
         "candidate": candidate if approved else {},
     }
+
+
+def _protected_test_paths(changed_files: object) -> list[str]:
+    if not isinstance(changed_files, dict):
+        return []
+    return sorted(path for path in changed_files if _is_test_path(path))
+
+
+def _is_test_path(path: object) -> bool:
+    if not path:
+        return False
+    normalized = str(path).replace("\\", "/").lower()
+    name = normalized.rsplit("/", 1)[-1]
+    return (
+        "/tests/" in f"/{normalized}"
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith(".test.js")
+        or name.endswith(".test.ts")
+        or name.endswith(".spec.js")
+        or name.endswith(".spec.ts")
+    )
