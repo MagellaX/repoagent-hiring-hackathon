@@ -25,6 +25,7 @@ from repoagent.observability import JsonlTracer
 from repoagent.runtime import AgentRuntime
 from repoagent.schema import AgentConfig
 from repoagent.tools import build_registry
+from repoagent.trace_inspector import render_trace_summary_markdown, summarize_trace
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -110,6 +111,15 @@ def main(argv: list[str] | None = None) -> int:
     ollama_parser.add_argument("--model", default="qwen2.5-coder:7b")
     ollama_parser.add_argument("--base-url", default="http://localhost:11434/v1")
     ollama_parser.add_argument("--timeout", type=float, default=180.0)
+
+    trace_parser = subparsers.add_parser(
+        "trace-summary",
+        help="Summarize a JSONL trace and optional checkpoint into reviewer-friendly evidence.",
+    )
+    trace_parser.add_argument("--trace", type=Path, required=True)
+    trace_parser.add_argument("--checkpoint", type=Path, default=None)
+    trace_parser.add_argument("--output", type=Path, default=None)
+    trace_parser.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "inventory":
@@ -293,6 +303,18 @@ def main(argv: list[str] | None = None) -> int:
                 sort_keys=True,
             )
         )
+        return 0
+    if args.command == "trace-summary":
+        summary = summarize_trace(args.trace, args.checkpoint)
+        rendered = (
+            json.dumps(summary, indent=2, sort_keys=True)
+            if args.json
+            else render_trace_summary_markdown(summary)
+        )
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered, encoding="utf-8")
+        print(rendered)
         return 0
     return 2
 

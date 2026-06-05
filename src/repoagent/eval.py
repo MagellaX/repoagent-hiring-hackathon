@@ -51,6 +51,14 @@ class RepairEvalResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RepairEdit:
+    target_file: str
+    target_function: str
+    replacement_body: str
+    removed_marker: str
+
+
+@dataclass(frozen=True, slots=True)
 class RepairScenario:
     name: str
     description: str
@@ -59,6 +67,19 @@ class RepairScenario:
     replacement_body: str
     removed_marker: str
     files: dict[str, str]
+    edits: tuple[RepairEdit, ...] = ()
+
+    def repair_edits(self) -> tuple[RepairEdit, ...]:
+        if self.edits:
+            return self.edits
+        return (
+            RepairEdit(
+                target_file=self.target_file,
+                target_function=self.target_function,
+                replacement_body=self.replacement_body,
+                removed_marker=self.removed_marker,
+            ),
+        )
 
 
 @dataclass(slots=True)
@@ -208,6 +229,92 @@ REPAIR_SCENARIOS: dict[str, RepairScenario] = {
             ),
         },
     ),
+    "receipt-total": RepairScenario(
+        name="receipt-total",
+        description="Repair a cross-module receipt total that needs exact cent conversion and quantity handling.",
+        target_file="money.py",
+        target_function="cents",
+        replacement_body="\n".join(
+            [
+                "from decimal import Decimal, ROUND_HALF_UP",
+                "value = Decimal(str(amount))",
+                "return int((value * 100).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))",
+            ]
+        ),
+        removed_marker="return int(float(amount) * 100)",
+        edits=(
+            RepairEdit(
+                target_file="money.py",
+                target_function="cents",
+                replacement_body="\n".join(
+                    [
+                        "from decimal import Decimal, ROUND_HALF_UP",
+                        "value = Decimal(str(amount))",
+                        "return int((value * 100).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))",
+                    ]
+                ),
+                removed_marker="return int(float(amount) * 100)",
+            ),
+            RepairEdit(
+                target_file="receipt.py",
+                target_function="receipt_total",
+                replacement_body="\n".join(
+                    [
+                        "total = 0",
+                        "for line in lines:",
+                        "    total += cents(line[\"price\"]) * int(line.get(\"quantity\", 1))",
+                        "return total",
+                    ]
+                ),
+                removed_marker="return sum(cents(line[\"price\"]) for line in lines)",
+            ),
+        ),
+        files={
+            "money.py": "\n".join(
+                [
+                    '"""Money conversion helpers."""',
+                    "",
+                    "",
+                    "def cents(amount: str) -> int:",
+                    "    # TODO: binary float truncation loses cents at receipt boundaries.",
+                    "    return int(float(amount) * 100)",
+                    "",
+                ]
+            ),
+            "receipt.py": "\n".join(
+                [
+                    '"""Receipt total helpers."""',
+                    "",
+                    "from money import cents",
+                    "",
+                    "",
+                    "def receipt_total(lines):",
+                    "    # TODO: quantity is ignored when calculating totals.",
+                    "    return sum(cents(line[\"price\"]) for line in lines)",
+                    "",
+                ]
+            ),
+            "test_receipt.py": "\n".join(
+                [
+                    "from money import cents",
+                    "from receipt import receipt_total",
+                    "",
+                    "",
+                    "def test_cent_conversion_rounds_half_up_without_float_truncation():",
+                    "    assert cents(\"10.015\") == 1002",
+                    "",
+                    "",
+                    "def test_receipt_total_respects_quantity():",
+                    "    lines = [",
+                    "        {\"price\": \"2.50\", \"quantity\": 3},",
+                    "        {\"price\": \"1.25\", \"quantity\": 2},",
+                    "    ]",
+                    "    assert receipt_total(lines) == 1000",
+                    "",
+                ]
+            ),
+        },
+    ),
 }
 
 
@@ -324,8 +431,21 @@ def run_repair_agent(
             target_function=scenario.target_function,
             replacement_body=scenario.replacement_body,
             removed_marker=scenario.removed_marker,
+            edits=tuple(
+                {
+                    "path": edit.target_file,
+                    "function_name": edit.target_function,
+                    "body": edit.replacement_body,
+                    "marker": edit.removed_marker,
+                }
+                for edit in scenario.repair_edits()
+            ),
         ),
-        config=AgentConfig(max_steps=34, compact_after=8, candidate_tool_count=90),
+        config=AgentConfig(
+            max_steps=max(34, 24 + (8 * len(scenario.repair_edits()))),
+            compact_after=8,
+            candidate_tool_count=90,
+        ),
         tracer=JsonlTracer(trace_path),
     )
     return runtime.run(
@@ -409,9 +529,10 @@ def evaluate_repair(
         failures.append("subagent was not called during repair")
     if not evidence_composed:
         failures.append("patch/test evidence was not composed")
-    repaired_text = (target / scenario.target_file).read_text(encoding="utf-8")
-    if scenario.removed_marker in repaired_text:
-        failures.append("broken implementation marker remained after repair")
+    for edit in scenario.repair_edits():
+        repaired_text = (target / edit.target_file).read_text(encoding="utf-8")
+        if edit.removed_marker in repaired_text:
+            failures.append(f"broken implementation marker remained in {edit.target_file}")
     if rollback_restored:
         failures.append("rollback restored snapshot during expected-success repair")
     if not report_path.exists():

@@ -200,33 +200,38 @@ def restore_snapshot(ctx: ToolContext) -> dict[str, object]:
 
 def summarize_change(ctx: ToolContext) -> dict[str, object]:
     patch = dict(ctx.args.get("patch", {}))
+    patches = [dict(item) for item in ctx.args.get("diffs", [])] or [patch]
     validation = dict(ctx.args.get("validation", {}))
+    validations = [dict(item) for item in ctx.args.get("validations", [])] or [validation]
     rollback = dict(ctx.args.get("rollback", {}))
+    rollbacks = [dict(item) for item in ctx.args.get("rollbacks", [])] or [rollback]
     tests_before = dict(ctx.args.get("tests_before", {}))
     tests_after = dict(ctx.args.get("tests_after", {}))
-    if rollback.get("restored"):
+    if any(item.get("restored") for item in rollbacks):
         outcome = "rolled_back"
     elif (
         tests_before.get("returncode") not in (0, None)
         and tests_after.get("returncode") == 0
-        and validation.get("ok", True)
+        and all(item.get("ok", True) for item in validations)
     ):
         outcome = "repaired"
     else:
         outcome = "changed"
+    changed_paths = [str(item.get("path")) for item in patches if item.get("diff")]
     evidence = {
-        "patch_path": patch.get("path"),
-        "validation_ok": validation.get("ok"),
+        "changed_paths": changed_paths,
+        "changed_file_count": len(changed_paths),
+        "validation_ok": all(item.get("ok", True) for item in validations),
         "tests_before": tests_before.get("returncode"),
         "tests_after": tests_after.get("returncode"),
-        "rollback_restored": rollback.get("restored", False),
-        "changed": bool(patch.get("diff")),
+        "rollback_restored": any(item.get("restored") for item in rollbacks),
+        "changed": bool(changed_paths),
     }
     return {
         "outcome": outcome,
         "evidence": evidence,
         "summary": (
-            f"{outcome}: {patch.get('path', 'unknown file')} changed; "
+            f"{outcome}: {len(changed_paths)} file(s) changed; "
             f"tests {tests_before.get('returncode')} -> {tests_after.get('returncode')}"
         ),
     }

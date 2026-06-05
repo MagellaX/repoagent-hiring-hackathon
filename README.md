@@ -1,10 +1,10 @@
 # RepoAgent Repair Council
 
-RepoAgent is a production-shaped autonomous repository-repair system. Its flagship workflow is a
-solution-free repair council: a lead model receives only a broken repository and objective, delegates
-independent investigation and repair attempts into isolated workspaces, sends viable candidates to
-adversarial verifiers, ranks them from environment outcomes, audits the winner, and only then mutates
-the parent workspace.
+RepoAgent is a **production-shaped, not production-grade**, autonomous repository-repair system. Its
+flagship workflow is a solution-free repair council: a lead model receives only a broken repository
+and objective, delegates independent investigation and repair attempts into isolated workspaces,
+sends viable candidates to adversarial verifiers, ranks them from environment outcomes, audits the
+winner, and only then mutates the parent workspace.
 
 The runtime exposes a searchable registry of **84 tools across 10 namespaces**. The model selects
 tools from registry metadata; execution, reference resolution, retries, rate limiting, typed errors,
@@ -36,6 +36,13 @@ Primary artifacts:
 - `outputs/council-live-checkpoint.json`: resumable state and structured artifact store
 - `outputs/council-live-report.md`: council decision and winning patch
 - `outputs/council-live-eval.json`: outcome grade for the completed checkpoint
+- `outputs/council-live-trace-summary.md`: reviewer-friendly summary generated from the trace
+
+Repeatable benchmark evidence:
+
+- `outputs/repair-suite-report.md`: 4/4 deterministic repair scenarios passed
+- `outputs/repair-eval-receipt-total.md`: coordinated multi-file repair of `money.py` and
+  `receipt.py`, completed in 35 tool calls
 
 ## Run It
 
@@ -60,6 +67,15 @@ repoagent council-demo --resume --model qwen2.5-coder:7b --delegate-model qwen2.
 # Run fresh solution-free, outcome-graded council trials.
 repoagent eval-council --scenarios slugify --trials 1 --model qwen2.5-coder:7b `
   --delegate-model qwen2.5-coder:1.5b --timeout 240
+
+# Run the repeatable four-scenario repair suite, including the multi-file receipt case.
+repoagent eval-repair-suite --target-root work/repair-suite --output outputs/repair-suite-report.md `
+  --trace-dir outputs
+
+# Summarize an unedited JSONL trace for reviewer inspection.
+repoagent trace-summary --trace outputs/council-live-trace.jsonl `
+  --checkpoint outputs/council-live-checkpoint.json `
+  --output outputs/council-live-trace-summary.md
 ```
 
 ## Requirement Map
@@ -72,10 +88,11 @@ repoagent eval-council --scenarios slugify --trials 1 --model qwen2.5-coder:7b `
   working memory and resolving later tool inputs from the artifact store.
 - **Production scaffolding:** JSONL observability, typed errors, exponential-backoff retries,
   external-call rate limiting, hash-preconditioned parent mutation, durable atomic checkpoints,
-  outcome evaluation, and unit/integration tests.
+  outcome evaluation, trace summarization, and unit/integration tests.
 - **Composable tools:** investigators feed workers; candidates feed verifiers and ranking; the
   ranked decision feeds audit; the audited candidate feeds guarded apply; the evidence chain feeds
-  the council report through structured references.
+  the council report through structured references. The deterministic repair planner also supports
+  coordinated multi-file patch sequences.
 
 ## Inspect First
 
@@ -85,4 +102,5 @@ repoagent eval-council --scenarios slugify --trials 1 --model qwen2.5-coder:7b `
 - `src/repoagent/tools/council.py`: outcome ranking and pre-mutation audit
 - `src/repoagent/checkpoint.py`: crash-consistent checkpoint save and orphan recovery
 - `src/repoagent/council_eval.py`: solution-free, outcome-based multi-trial evaluation
+- `src/repoagent/trace_inspector.py`: compact evidence summaries generated from raw JSONL traces
 - `MEMO.md`: scope, cuts, and the design decision I would defend

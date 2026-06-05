@@ -110,6 +110,7 @@ def build_repair(ctx: ToolContext) -> dict[str, object]:
     subagent = ctx.args.get("subagent", {})
     change = ctx.args.get("change", {})
     diff = ctx.args.get("diff", {})
+    diffs = [dict(item) for item in ctx.args.get("diffs", [])] or [dict(diff)]
     diagnostics = dict(ctx.args.get("diagnostics", {}))
     findings = list(subagent.get("findings", []))
     before_code = tests_before.get("returncode")
@@ -155,7 +156,9 @@ def build_repair(ctx: ToolContext) -> dict[str, object]:
         "## Patch Evidence",
         "",
         "```diff",
-        _clean_fenced_text(diff.get("diff", "")),
+        _clean_fenced_text(
+            "\n".join(str(item.get("diff", "")).rstrip() for item in diffs if item.get("diff"))
+        ),
         "```",
         "",
         "## Subagent Cross-Check",

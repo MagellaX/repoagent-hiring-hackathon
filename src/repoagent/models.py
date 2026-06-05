@@ -1447,6 +1447,7 @@ class RepoRepairPlanner:
         ]
     )
     removed_marker: str = "return text.strip().lower()"
+    edits: tuple[dict[str, str], ...] = ()
 
     def next_call(self, state: AgentState, manifest: list[ToolManifestEntry]) -> ToolCall | None:
         sequence = [
@@ -1464,23 +1465,57 @@ class RepoRepairPlanner:
             self._lint_python,
             self._tests_before,
             self._subagent_review,
-            self._read_target,
-            self._extract_symbols,
-            self._complexity,
-            self._snapshot,
-            self._replace_function,
-            self._validate_marker_removed,
-            self._tests_after,
-            self._rollback_if_regressed,
-            self._diff_file,
-            self._summarize_change,
-            self._build_repair_report,
-            self._write_report,
-            self._append_evidence,
         ]
+        for edit_index in range(len(self._repair_edits())):
+            sequence.extend(
+                [
+                    lambda state, edit_index=edit_index: self._read_target(state, edit_index),
+                    lambda state, edit_index=edit_index: self._extract_symbols(state, edit_index),
+                    lambda state, edit_index=edit_index: self._complexity(state, edit_index),
+                    lambda state, edit_index=edit_index: self._snapshot(state, edit_index),
+                    lambda state, edit_index=edit_index: self._replace_function(state, edit_index),
+                    lambda state, edit_index=edit_index: self._validate_marker_removed(
+                        state, edit_index
+                    ),
+                ]
+            )
+        sequence.extend(
+            [
+                self._tests_after,
+                *[
+                    lambda state, edit_index=edit_index: self._rollback_if_regressed(
+                        state, edit_index
+                    )
+                    for edit_index in range(len(self._repair_edits()))
+                ],
+                *[
+                    lambda state, edit_index=edit_index: self._diff_file(state, edit_index)
+                    for edit_index in range(len(self._repair_edits()))
+                ],
+                self._summarize_change,
+                self._build_repair_report,
+                self._write_report,
+                self._append_evidence,
+            ]
+        )
         if state.step >= len(sequence):
             return None
         return sequence[state.step](state)
+
+    def _repair_edits(self) -> tuple[dict[str, str], ...]:
+        if self.edits:
+            return self.edits
+        return (
+            {
+                "path": self.target_file,
+                "function_name": self.target_function,
+                "body": self.replacement_body,
+                "marker": self.removed_marker,
+            },
+        )
+
+    def _edit(self, index: int) -> dict[str, str]:
+        return self._repair_edits()[index]
 
     def _latest_ref(self, state: AgentState, tool_name: str, path: str | None = None) -> dict[str, object]:
         result_id = state.result_ids_by_tool[tool_name][-1]
@@ -1488,6 +1523,22 @@ class RepoRepairPlanner:
         if path:
             ref["path"] = path
         return {"$ref": ref}
+
+    def _indexed_ref(
+        self,
+        state: AgentState,
+        tool_name: str,
+        index: int,
+        path: str | None = None,
+    ) -> dict[str, object]:
+        result_id = state.result_ids_by_tool[tool_name][index]
+        ref: dict[str, object] = {"id": result_id}
+        if path:
+            ref["path"] = path
+        return {"$ref": ref}
+
+    def _all_refs(self, state: AgentState, tool_name: str) -> list[dict[str, object]]:
+        return [{"$ref": {"id": result_id}} for result_id in state.result_ids_by_tool.get(tool_name, [])]
 
     def _plan_create(self, state: AgentState) -> ToolCall:
         return ToolCall("plan.create", {"objective": state.objective}, "Plan an evidence-backed repair.")
@@ -1533,60 +1584,67 @@ class RepoRepairPlanner:
         return ToolCall("quality.run_tests", {"args": ["-q"]}, "Establish failing baseline.")
 
     def _subagent_review(self, state: AgentState) -> ToolCall:
+        files = ", ".join(edit["path"] for edit in self._repair_edits())
         return ToolCall(
             "subagent.code_review",
-            {"focus": f"repair failing tests around {self.target_file}:{self.target_function}"},
+            {"focus": f"repair failing tests around {files}"},
             "Ask isolated subagent for independent risk scan.",
         )
 
-    def _read_target(self, state: AgentState) -> ToolCall:
-        return ToolCall("fs.read_text", {"path": self.target_file}, "Read target source before edit.")
+    def _read_target(self, state: AgentState, edit_index: int = 0) -> ToolCall:
+        edit = self._edit(edit_index)
+        return ToolCall("fs.read_text", {"path": edit["path"]}, "Read target source before edit.")
 
-    def _extract_symbols(self, state: AgentState) -> ToolCall:
-        return ToolCall("code.extract_symbols", {"path": self.target_file}, "Locate target symbol.")
+    def _extract_symbols(self, state: AgentState, edit_index: int = 0) -> ToolCall:
+        edit = self._edit(edit_index)
+        return ToolCall("code.extract_symbols", {"path": edit["path"]}, "Locate target symbol.")
 
-    def _complexity(self, state: AgentState) -> ToolCall:
-        return ToolCall("code.complexity_estimate", {"path": self.target_file}, "Estimate edit risk.")
+    def _complexity(self, state: AgentState, edit_index: int = 0) -> ToolCall:
+        edit = self._edit(edit_index)
+        return ToolCall("code.complexity_estimate", {"path": edit["path"]}, "Estimate edit risk.")
 
-    def _snapshot(self, state: AgentState) -> ToolCall:
-        return ToolCall("patch.snapshot_file", {"path": self.target_file}, "Capture rollback snapshot.")
+    def _snapshot(self, state: AgentState, edit_index: int = 0) -> ToolCall:
+        edit = self._edit(edit_index)
+        return ToolCall("patch.snapshot_file", {"path": edit["path"]}, "Capture rollback snapshot.")
 
-    def _replace_function(self, state: AgentState) -> ToolCall:
+    def _replace_function(self, state: AgentState, edit_index: int = 0) -> ToolCall:
+        edit = self._edit(edit_index)
         return ToolCall(
             "patch.replace_function_body",
             {
-                "path": self.target_file,
-                "function_name": self.target_function,
-                "body": self.replacement_body,
+                "path": edit["path"],
+                "function_name": edit["function_name"],
+                "body": edit["body"],
             },
             "Apply minimal function-body repair.",
         )
 
-    def _validate_marker_removed(self, state: AgentState) -> ToolCall:
+    def _validate_marker_removed(self, state: AgentState, edit_index: int = 0) -> ToolCall:
+        edit = self._edit(edit_index)
         return ToolCall(
             "patch.validate_no_marker",
-            {"path": self.target_file, "marker": self.removed_marker},
+            {"path": edit["path"], "marker": edit["marker"]},
             "Validate the broken implementation was removed.",
         )
 
     def _tests_after(self, state: AgentState) -> ToolCall:
         return ToolCall("quality.run_tests", {"args": ["-q"]}, "Prove tests pass after repair.")
 
-    def _rollback_if_regressed(self, state: AgentState) -> ToolCall:
+    def _rollback_if_regressed(self, state: AgentState, edit_index: int = 0) -> ToolCall:
         test_results = state.result_ids_by_tool["quality.run_tests"]
         return ToolCall(
             "patch.rollback_if_regressed",
             {
-                "snapshot": self._latest_ref(state, "patch.snapshot_file"),
+                "snapshot": self._indexed_ref(state, "patch.snapshot_file", edit_index),
                 "tests_after": {"$ref": {"id": test_results[-1]}},
             },
             "Restore snapshot automatically if tests regressed.",
         )
 
-    def _diff_file(self, state: AgentState) -> ToolCall:
+    def _diff_file(self, state: AgentState, edit_index: int = 0) -> ToolCall:
         return ToolCall(
             "patch.diff_file",
-            {"snapshot": self._latest_ref(state, "patch.snapshot_file")},
+            {"snapshot": self._indexed_ref(state, "patch.snapshot_file", edit_index)},
             "Diff repaired file against snapshot.",
         )
 
@@ -1596,8 +1654,11 @@ class RepoRepairPlanner:
             "patch.summarize_change",
             {
                 "patch": self._latest_ref(state, "patch.diff_file"),
+                "diffs": self._all_refs(state, "patch.diff_file"),
                 "validation": self._latest_ref(state, "patch.validate_no_marker"),
+                "validations": self._all_refs(state, "patch.validate_no_marker"),
                 "rollback": self._latest_ref(state, "patch.rollback_if_regressed"),
+                "rollbacks": self._all_refs(state, "patch.rollback_if_regressed"),
                 "tests_before": {"$ref": {"id": test_results[0]}},
                 "tests_after": {"$ref": {"id": test_results[-1]}},
             },
@@ -1615,6 +1676,7 @@ class RepoRepairPlanner:
                 "subagent": self._latest_ref(state, "subagent.code_review"),
                 "change": self._latest_ref(state, "patch.summarize_change"),
                 "diff": self._latest_ref(state, "patch.diff_file"),
+                "diffs": self._all_refs(state, "patch.diff_file"),
             },
             "Build evidence-backed repair report.",
         )
@@ -1640,7 +1702,7 @@ class RepoRepairPlanner:
                     [
                         "- `quality.run_tests` established a failing baseline.",
                         "- `patch.snapshot_file` captured rollback state.",
-                        "- `patch.replace_function_body` made one constrained edit.",
+                        "- `patch.replace_function_body` made constrained edit(s).",
                         "- `quality.run_tests` proved the repair.",
                         "- `patch.diff_file` and `patch.summarize_change` composed structured evidence.",
                     ]

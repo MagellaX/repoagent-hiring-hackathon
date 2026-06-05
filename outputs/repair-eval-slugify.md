@@ -2,8 +2,8 @@
 
 - Runtime status: `complete`
 - Tool calls: `27`
-- Registered tools: `77`
-- Namespaces: `9` (code, external, fs, patch, plan, quality, repo, report, subagent)
+- Registered tools: `84`
+- Namespaces: `10` (code, council, external, fs, patch, plan, quality, repo, report, subagent)
 - Trace: `outputs\repair-eval-slugify.jsonl`
 - Generated repair report: `work\repair-suite\slugify\REPAIR_REPORT.md`
 

@@ -10,12 +10,12 @@ operate in copied workspaces with isolated state and scoped tools. Successful ca
 separate adversarial verifier sessions. The parent ranks candidates from test outcomes and verifier
 verdicts, audits the winner, and applies it only with original-file hash preconditions.
 
-The runtime is provider-neutral and production-shaped: searchable tool metadata rather than manual
-dispatch, typed errors, retries with exponential backoff, rate limiting for external tools, JSONL
-observability, structured artifact references, bounded context compaction, and durable checkpoints.
-Checkpoint loading chooses the newest valid atomic-write candidate, so a completed tool call survives
-even if Windows blocks the final rename. Deterministic planners exist only as regression scaffolding;
-the flagship claim is the live local-model council.
+The runtime is provider-neutral and production-shaped, not production-grade: searchable tool metadata
+rather than manual dispatch, typed errors, retries with exponential backoff, rate limiting for
+external tools, JSONL observability, structured artifact references, bounded context compaction, and
+durable checkpoints. Checkpoint loading chooses the newest valid atomic-write candidate, so a
+completed tool call survives even if Windows blocks the final rename. Deterministic planners exist as
+regression scaffolding; the flagship claim is the live local-model council.
 
 The checked-in Ollama trace is the primary evidence. With no target-file or patch hint, the parent
 completed 30 tool calls. It launched two investigators, attempted six isolated repair candidates,
@@ -24,14 +24,17 @@ winner, applied it to the parent, and passed final tests and lint. Across parent
 contexts, the trace contains 146 successful tool executions and 15 context compactions. The
 machine outcome grader reports PASS. The trace is intentionally unedited: failed repairs, malformed
 model selections, escalation to the stronger model, interruptions, and recovery remain visible.
+After the live run, I added a trace-summary command for reviewer inspection and expanded the
+repeatable repair suite to four scenarios, including a coordinated two-file money/receipt repair.
 
 ## What I Cut
 
-I cut container or VM isolation for untrusted repository execution, distributed workers, a trace UI,
-hosted-provider credentials, semantic multi-file merge conflict handling, and broad live-model
-benchmarking. The included outcome harness can run multiple scenarios and trials, but I did not spend
-the window manufacturing a large benchmark result from slow local inference. The completed live run,
-failure modes, and recovery behavior are the deeper artifact.
+I cut container or VM isolation for untrusted repository execution, distributed workers, an
+interactive trace replay UI, hosted-provider credentials, semantic merge handling for arbitrary
+multi-file edits, and broad live-model benchmarking. The included outcome harness can run multiple
+scenarios and trials, but I did not spend the window manufacturing a large benchmark result from slow
+local inference. The completed live run, failure modes, recovery behavior, and harder deterministic
+suite are the deeper artifact.
 
 ## With More Time
 
