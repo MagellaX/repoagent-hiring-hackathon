@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
 import difflib
 import re
+import textwrap
 
 from repoagent.errors import ToolValidationError
 from repoagent.registry import ToolRegistry, ToolSpec
@@ -108,7 +111,32 @@ def apply_text_replacement(ctx: ToolContext) -> dict[str, object]:
 def replace_function_body(ctx: ToolContext) -> dict[str, object]:
     path = ctx.path(ctx.args["path"])
     function_name = str(ctx.args["function_name"])
-    new_body = str(ctx.args["body"]).rstrip("\n")
+    new_body = textwrap.dedent(str(ctx.args["body"])).strip("\n")
+    first_body_line = next((line.strip() for line in new_body.splitlines() if line.strip()), "")
+    if not first_body_line:
+        raise ToolValidationError(
+            "function body must contain at least one statement",
+            details={"path": relpath(ctx.root, path), "function_name": function_name},
+        )
+    if re.match(r"^(async\s+def|def)\s+\w+\s*\(", first_body_line):
+        raise ToolValidationError(
+            "function body must contain statements, not a def line",
+            details={
+                "path": relpath(ctx.root, path),
+                "function_name": function_name,
+                "first_body_line": first_body_line[:160],
+            },
+        )
+    foreign_comment = _first_foreign_comment_line(new_body)
+    if foreign_comment:
+        raise ToolValidationError(
+            "function body contains non-Python comment syntax",
+            details={
+                "path": relpath(ctx.root, path),
+                "function_name": function_name,
+                "line": foreign_comment[:160],
+            },
+        )
     text = read_text_lossy(path)
     lines = text.splitlines()
     start = _find_function_start(lines, function_name)
@@ -139,6 +167,8 @@ def replace_function_body(ctx: ToolContext) -> dict[str, object]:
     ]
     updated_lines = lines[:body_start] + replacement + lines[body_end:]
     updated = "\n".join(updated_lines) + ("\n" if text.endswith("\n") else "")
+    tree = _parse_python_or_raise(updated, relpath(ctx.root, path))
+    _validate_function_name_loads(tree, function_name, relpath(ctx.root, path))
     path.write_text(updated, encoding="utf-8")
     return {
         "path": relpath(ctx.root, path),
@@ -273,6 +303,8 @@ def apply_candidate(ctx: ToolContext) -> dict[str, object]:
     applied = []
     for relative, text in changed_files.items():
         path = ctx.path(str(relative))
+        if path.suffix == ".py":
+            _parse_python_or_raise(str(text), str(relative))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(text), encoding="utf-8")
         applied.append({"path": str(relative), "sha256": sha256_file(path)})
@@ -312,6 +344,164 @@ def _repo_function_candidates(root, function_name: str) -> list[dict[str, object
         if start is not None:
             candidates.append({"path": relpath(root, path), "line": start + 1})
     return candidates[:20]
+
+
+def _first_foreign_comment_line(body: str) -> str | None:
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("//") or stripped.startswith("/*"):
+            return stripped
+    return None
+
+
+def _parse_python_or_raise(text: str, path: str) -> ast.Module:
+    try:
+        return ast.parse(text)
+    except SyntaxError as exc:
+        raise ToolValidationError(
+            "patched Python file is syntactically invalid",
+            details={
+                "path": path,
+                "lineno": exc.lineno,
+                "offset": exc.offset,
+                "text": (exc.text or "").strip()[:200],
+                "message": exc.msg,
+            },
+        ) from exc
+
+
+def _validate_function_name_loads(tree: ast.Module, function_name: str, path: str) -> None:
+    function = _find_function_node(tree, function_name)
+    if function is None:
+        return
+    local_names = _function_bound_names(function)
+    module_names = _module_bound_names(tree)
+    loaded_names = _function_loaded_names(function)
+    allowed = local_names | module_names | set(dir(builtins))
+    undefined = sorted(name for name in loaded_names - allowed if not name.startswith("__"))
+    if undefined:
+        raise ToolValidationError(
+            "function body references undefined names",
+            details={
+                "path": path,
+                "function_name": function_name,
+                "undefined_names": undefined[:20],
+                "available_arguments": sorted(_argument_names(function)),
+                "local_bindings": sorted(local_names)[:50],
+                "module_bindings": sorted(module_names)[:50],
+            },
+        )
+
+
+def _find_function_node(tree: ast.Module, function_name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == function_name:
+            return node
+    return None
+
+
+def _argument_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    args = function.args
+    names = {arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs}
+    if args.vararg:
+        names.add(args.vararg.arg)
+    if args.kwarg:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _function_bound_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    visitor = _FunctionBindingVisitor()
+    for statement in function.body:
+        visitor.visit(statement)
+    return _argument_names(function) | visitor.names
+
+
+def _function_loaded_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    visitor = _FunctionLoadVisitor()
+    for statement in function.body:
+        visitor.visit(statement)
+    return visitor.names
+
+
+def _module_bound_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for statement in tree.body:
+        if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            names.add(statement.name)
+        elif isinstance(statement, ast.Import):
+            names.update(_imported_names(statement.names))
+        elif isinstance(statement, ast.ImportFrom):
+            names.update(_imported_names(statement.names))
+        elif isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                names.update(_store_names(target))
+        elif isinstance(statement, ast.AnnAssign | ast.AugAssign):
+            names.update(_store_names(statement.target))
+    return names
+
+
+def _imported_names(aliases: list[ast.alias]) -> set[str]:
+    names = set()
+    for alias in aliases:
+        names.add(alias.asname or alias.name.split(".", 1)[0])
+    return names
+
+
+def _store_names(node: ast.AST) -> set[str]:
+    names = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+            names.add(child.id)
+    return names
+
+
+class _FunctionBindingVisitor(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.names: set[str] = set()
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Store):
+            self.names.add(node.id)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self.names.update(_imported_names(node.names))
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self.names.update(_imported_names(node.names))
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self.names.add(node.name)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self.names.add(node.name)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self.names.add(node.name)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        return None
+
+
+class _FunctionLoadVisitor(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.names: set[str] = set()
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self.names.add(node.id)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        return None
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        return None
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        return None
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        return None
 
 
 def _unified_diff(before: str, after: str, path: str) -> str:

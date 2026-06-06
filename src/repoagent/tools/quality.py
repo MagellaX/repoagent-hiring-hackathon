@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import py_compile
 import subprocess
 
@@ -34,6 +35,7 @@ def register(registry: ToolRegistry) -> None:
     add("run_tests", "Run pytest if a test suite is present.", run_tests, args="array")
     add("run_lint_python", "Compile Python files to catch syntax errors.", run_lint_python)
     add("static_scan", "Run lightweight static checks for risky patterns.", static_scan)
+    add("semantic_probe", "Run isolated adversarial semantic probes for recognized APIs.", semantic_probe)
     add("check_large_files", "Find large files that may not belong in git.", check_large_files)
     add("check_generated_files", "Detect generated or vendored-looking files.", check_generated_files)
     add("check_config", "Check common repository configuration files.", check_config)
@@ -100,6 +102,157 @@ def static_scan(ctx: ToolContext) -> dict[str, object]:
                 if marker in line:
                     findings.append({"path": relpath(ctx.root, path), "line": line_no, "marker": marker})
     return {"findings": findings, "count": len(findings)}
+
+
+def semantic_probe(ctx: ToolContext) -> dict[str, object]:
+    probes = []
+    contracts = []
+    if (ctx.root / "money.py").exists():
+        money_text = read_text_lossy(ctx.root / "money.py", limit_chars=20_000)
+        if "def cents" in money_text:
+            probe_name = "money.cents_decimal_half_up"
+            contract = (
+                "money.cents(amount) converts decimal-string prices to integer cents with exact "
+                "ROUND_HALF_UP behavior; binary float and Python round are not reliable enough."
+            )
+            probe = _run_python_probe(ctx.root, probe_name, _money_cents_probe())
+            probe["contract"] = contract
+            probes.append(probe)
+            contracts.append({"probe": probe_name, "contract": contract})
+    if (ctx.root / "money.py").exists() and (ctx.root / "receipt.py").exists():
+        receipt_text = read_text_lossy(ctx.root / "receipt.py", limit_chars=20_000)
+        if "def receipt_total" in receipt_text:
+            probe_name = "receipt.total_quantity_decimal"
+            contract = (
+                "receipt_total(lines) sums cents(price) multiplied by integer quantity for every "
+                "line, preserving exact cent conversion across module boundaries."
+            )
+            probe = _run_python_probe(ctx.root, probe_name, _receipt_total_probe())
+            probe["contract"] = contract
+            probes.append(probe)
+            contracts.append({"probe": probe_name, "contract": contract})
+    failures = [
+        failure
+        for probe in probes
+        for failure in probe.get("failures", [])
+        if isinstance(failure, dict)
+    ]
+    return {
+        "ok": not failures,
+        "count": len(probes),
+        "probes": probes,
+        "contracts": contracts,
+        "failures": failures,
+        "reason": "" if probes else "no recognized semantic probes",
+    }
+
+
+def _run_python_probe(root, name: str, code: str) -> dict[str, object]:
+    try:
+        proc = subprocess.run(
+            ["python", "-c", code],
+            cwd=root,
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "name": name,
+            "ok": False,
+            "returncode": -1,
+            "failures": [
+                {
+                    "probe": name,
+                    "message": "semantic probe timed out",
+                    "stdout_tail": (exc.stdout or "")[-1000:] if isinstance(exc.stdout, str) else "",
+                    "stderr_tail": (exc.stderr or "")[-1000:] if isinstance(exc.stderr, str) else "",
+                }
+            ],
+        }
+    if proc.returncode != 0:
+        return {
+            "name": name,
+            "ok": False,
+            "returncode": proc.returncode,
+            "failures": [
+                {
+                    "probe": name,
+                    "message": "semantic probe process failed",
+                    "stdout_tail": proc.stdout[-1000:],
+                    "stderr_tail": proc.stderr[-1000:],
+                }
+            ],
+        }
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {
+            "name": name,
+            "ok": False,
+            "returncode": proc.returncode,
+            "failures": [
+                {
+                    "probe": name,
+                    "message": "semantic probe returned non-JSON output",
+                    "stdout_tail": proc.stdout[-1000:],
+                }
+            ],
+        }
+    failures = []
+    for failure in payload.get("failures", []):
+        if isinstance(failure, dict):
+            failure.setdefault("probe", name)
+            failures.append(failure)
+    return {
+        "name": name,
+        "ok": not failures,
+        "returncode": proc.returncode,
+        "cases": payload.get("cases", 0),
+        "failures": failures,
+    }
+
+
+def _money_cents_probe() -> str:
+    return r'''
+import json
+from decimal import Decimal, ROUND_HALF_UP
+from money import cents
+
+cases = ["1.005", "2.675", "10.015", "0.335"]
+failures = []
+for value in cases:
+    expected = int((Decimal(value) * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    actual = cents(value)
+    if actual != expected:
+        failures.append({"value": value, "expected": expected, "actual": actual})
+print(json.dumps({"cases": len(cases), "failures": failures}))
+'''
+
+
+def _receipt_total_probe() -> str:
+    return r'''
+import json
+from decimal import Decimal, ROUND_HALF_UP
+from receipt import receipt_total
+
+def expected_cents(value):
+    return int((Decimal(value) * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+cases = [
+    [{"price": "1.005", "quantity": 2}, {"price": "0.335", "quantity": 3}],
+    [{"price": "2.675", "quantity": 1}, {"price": "10.015", "quantity": 1}],
+]
+failures = []
+for lines in cases:
+    expected = sum(expected_cents(item["price"]) * int(item["quantity"]) for item in lines)
+    actual = receipt_total(lines)
+    if actual != expected:
+        failures.append({"lines": lines, "expected": expected, "actual": actual})
+print(json.dumps({"cases": len(cases), "failures": failures}))
+'''
 
 
 def check_large_files(ctx: ToolContext) -> dict[str, object]:

@@ -62,13 +62,39 @@ def test_compaction_preserves_semantic_file_and_import_evidence(tmp_path: Path):
             step=3,
         ),
         Observation(
+            call=ToolCall("quality.semantic_probe", {}),
+            result=ToolResult(
+                tool_name="quality.semantic_probe",
+                call_id="call_semantic",
+                output={
+                    "ok": False,
+                    "count": 1,
+                    "contracts": [
+                        {
+                            "probe": "money.cents_decimal_half_up",
+                            "contract": "convert decimal strings with exact ROUND_HALF_UP",
+                        }
+                    ],
+                    "failures": [
+                        {
+                            "probe": "money.cents_decimal_half_up",
+                            "value": "10.015",
+                            "expected": 1002,
+                            "actual": 1001,
+                        }
+                    ],
+                },
+            ),
+            step=4,
+        ),
+        Observation(
             call=ToolCall("repo.test_discovery", {}),
             result=ToolResult(
                 tool_name="repo.test_discovery",
                 call_id="call_discovery",
                 output={"tests": ["test_receipt.py"]},
             ),
-            step=4,
+            step=5,
         ),
         Observation(
             call=ToolCall("code.api_surface", {}),
@@ -77,7 +103,7 @@ def test_compaction_preserves_semantic_file_and_import_evidence(tmp_path: Path):
                 call_id="call_api",
                 output={"public_symbols": []},
             ),
-            step=5,
+            step=6,
         ),
         Observation(
             call=ToolCall("fs.read_text", {"path": "receipt.py"}),
@@ -86,7 +112,7 @@ def test_compaction_preserves_semantic_file_and_import_evidence(tmp_path: Path):
                 call_id="call_read_receipt",
                 output={"path": "receipt.py", "text": "from money import cents\n"},
             ),
-            step=6,
+            step=7,
         ),
     ]
     runtime = AgentRuntime(
@@ -103,3 +129,6 @@ def test_compaction_preserves_semantic_file_and_import_evidence(tmp_path: Path):
     assert "def cents" in memory
     assert "local_imports" in memory
     assert "test_receipt_total_respects_quantity" in memory
+    assert "money.cents_decimal_half_up" in memory
+    assert "10.015" in memory
+    assert "ROUND_HALF_UP" in memory

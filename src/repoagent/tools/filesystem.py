@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import tomllib
 
+from repoagent.errors import ToolValidationError
 from repoagent.registry import ToolRegistry, ToolSpec
 from repoagent.tools.base import ToolContext, read_text_lossy, relpath, sha256_file, text_files
 
@@ -107,6 +109,8 @@ def write_text(ctx: ToolContext) -> dict[str, object]:
     path = ctx.path(ctx.args["path"])
     path.parent.mkdir(parents=True, exist_ok=True)
     text = str(ctx.args.get("text", ""))
+    if path.suffix == ".py":
+        _validate_python_text(text, relpath(ctx.root, path))
     before = read_text_lossy(path) if path.is_file() else None
     path.write_text(text, encoding="utf-8")
     return {
@@ -187,6 +191,8 @@ def replace_text(ctx: ToolContext) -> dict[str, object]:
     new = str(ctx.args.get("new", ""))
     text = read_text_lossy(path)
     updated = text.replace(old, new)
+    if path.suffix == ".py":
+        _validate_python_text(updated, relpath(ctx.root, path))
     path.write_text(updated, encoding="utf-8")
     return {"path": relpath(ctx.root, path), "replacements": text.count(old)}
 
@@ -211,3 +217,19 @@ def read_toml(ctx: ToolContext) -> dict[str, object]:
 def safe_path_check(ctx: ToolContext) -> dict[str, object]:
     path = ctx.path(ctx.args.get("path"))
     return {"path": str(path), "safe": True}
+
+
+def _validate_python_text(text: str, path: str) -> None:
+    try:
+        ast.parse(text)
+    except SyntaxError as exc:
+        raise ToolValidationError(
+            "written Python file is syntactically invalid",
+            details={
+                "path": path,
+                "lineno": exc.lineno,
+                "offset": exc.offset,
+                "text": (exc.text or "").strip()[:200],
+                "message": exc.msg,
+            },
+        ) from exc

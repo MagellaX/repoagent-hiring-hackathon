@@ -8,7 +8,7 @@ from repoagent.runtime import AgentRuntime
 from repoagent.schema import AgentConfig, AgentState, ToolCall, ToolManifestEntry
 from repoagent.tools import build_registry
 from repoagent.tools.base import ToolContext
-from repoagent.tools.subagent import _live_planner
+from repoagent.tools.subagent import _live_planner, _live_worker_registry
 
 
 class SubagentOnlyPlanner(ModelAdapter):
@@ -55,11 +55,24 @@ def test_live_planner_accepts_repair_guard_options(tmp_path: Path):
         max_tool_calls_before_finish=3,
         required_arguments_by_tool={},
         mutation_tool_names=("fs.write_text",),
+        finish_after_successful_post_mutation_validation=True,
+        post_mutation_success_tool_names=("quality.run_tests", "quality.run_lint_python"),
         protect_test_files_from_mutation=True,
         require_source_read_before_mutation=True,
         require_imported_source_read_before_mutation=True,
     )
 
+    assert planner.finish_after_successful_post_mutation_validation is True
+    assert planner.post_mutation_success_tool_names == (
+        "quality.run_tests",
+        "quality.run_lint_python",
+    )
     assert planner.protect_test_files_from_mutation is True
     assert planner.require_source_read_before_mutation is True
     assert planner.require_imported_source_read_before_mutation is True
+
+
+def test_live_worker_registry_exposes_semantic_probe():
+    names = {tool.name for tool in _live_worker_registry().all()}
+
+    assert "quality.semantic_probe" in names

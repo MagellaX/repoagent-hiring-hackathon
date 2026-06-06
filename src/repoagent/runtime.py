@@ -263,9 +263,30 @@ class AgentRuntime:
             entry["returncode"] = output.get("returncode")
             entry["stdout_tail"] = self._clip(str(output.get("stdout_tail", "")), 900)
             entry["stderr_tail"] = self._clip(str(output.get("stderr_tail", "")), 900)
+        elif observation.call.name == "quality.semantic_probe":
+            contracts = output.get("contracts", [])
+            if not isinstance(contracts, list):
+                contracts = []
+            failures = output.get("failures", [])
+            if not isinstance(failures, list):
+                failures = []
+            entry["semantic_ok"] = output.get("ok")
+            entry["probe_count"] = output.get("count")
+            entry["contracts"] = contracts[:6]
+            entry["failures"] = failures[:6]
         elif observation.call.name == "code.import_graph":
             entry["imports"] = output.get("imports", {})
             entry["local_imports"] = output.get("local_imports", {})
+        elif observation.call.name == "code.repair_context":
+            entry["failure_summary"] = output.get("failure_summary", {})
+            entry["candidate_files"] = output.get("candidate_files", [])
+            entry["patch_targets"] = output.get("patch_targets", [])
+            source_excerpts = output.get("source_excerpts", {})
+            if isinstance(source_excerpts, dict):
+                entry["source_excerpts"] = {
+                    str(path): self._clip(str(excerpt), 900)
+                    for path, excerpt in list(source_excerpts.items())[:4]
+                }
         elif observation.call.name in {"fs.write_text", "patch.replace_function_body"}:
             entry["path"] = output.get("path")
             entry["changed"] = output.get("changed", bool(output.get("diff")))

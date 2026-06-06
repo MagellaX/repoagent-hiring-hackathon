@@ -7,6 +7,7 @@ from repoagent.errors import ToolValidationError
 from repoagent.observability import JsonlTracer
 from repoagent.tools.base import ToolContext
 from repoagent.tools.patching import (
+    apply_candidate,
     diff_file,
     replace_function_body,
     rollback_if_regressed,
@@ -118,3 +119,108 @@ def test_replace_function_body_reports_repo_candidates(tmp_path: Path):
 
     assert exc_info.value.details["available_functions"] == ["receipt_total"]
     assert exc_info.value.details["repo_candidates"] == [{"path": "money.py", "line": 1}]
+
+
+def test_replace_function_body_rejects_nested_def_payload(tmp_path: Path):
+    (tmp_path / "money.py").write_text("def cents(amount):\n    return 0\n", encoding="utf-8")
+    context = ToolContext(
+        root=tmp_path,
+        args={
+            "path": "money.py",
+            "function_name": "cents",
+            "body": "def cents(amount):\n    return 1",
+        },
+        artifacts=ArtifactStore(),
+        tracer=JsonlTracer(),
+        session_id="test",
+    )
+
+    with pytest.raises(ToolValidationError) as exc_info:
+        replace_function_body(context)
+
+    assert "not a def line" in str(exc_info.value)
+
+
+def test_replace_function_body_dedents_model_indented_body(tmp_path: Path):
+    (tmp_path / "maths.py").write_text("def identity(amount):\n    return 0\n", encoding="utf-8")
+    context = ToolContext(
+        root=tmp_path,
+        args={
+            "path": "maths.py",
+            "function_name": "identity",
+            "body": "    value = amount\n    return value",
+        },
+        artifacts=ArtifactStore(),
+        tracer=JsonlTracer(),
+        session_id="test",
+    )
+
+    replace_function_body(context)
+
+    assert (tmp_path / "maths.py").read_text(encoding="utf-8") == (
+        "def identity(amount):\n"
+        "    value = amount\n"
+        "    return value\n"
+    )
+
+
+def test_replace_function_body_rejects_non_python_comment_syntax(tmp_path: Path):
+    (tmp_path / "receipt.py").write_text("def receipt_total(lines):\n    return 0\n", encoding="utf-8")
+    context = ToolContext(
+        root=tmp_path,
+        args={
+            "path": "receipt.py",
+            "function_name": "receipt_total",
+            "body": "// Corrected receipt_total function\nreturn 1",
+        },
+        artifacts=ArtifactStore(),
+        tracer=JsonlTracer(),
+        session_id="test",
+    )
+
+    with pytest.raises(ToolValidationError) as exc_info:
+        replace_function_body(context)
+
+    assert "non-Python comment syntax" in str(exc_info.value)
+
+
+def test_replace_function_body_rejects_undefined_loaded_name(tmp_path: Path):
+    (tmp_path / "money.py").write_text("def cents(amount):\n    return 0\n", encoding="utf-8")
+    context = ToolContext(
+        root=tmp_path,
+        args={
+            "path": "money.py",
+            "function_name": "cents",
+            "body": "return int(float(value) * 100 + 0.5)",
+        },
+        artifacts=ArtifactStore(),
+        tracer=JsonlTracer(),
+        session_id="test",
+    )
+
+    with pytest.raises(ToolValidationError) as exc_info:
+        replace_function_body(context)
+
+    assert exc_info.value.details["undefined_names"] == ["value"]
+    assert exc_info.value.details["available_arguments"] == ["amount"]
+
+
+def test_apply_candidate_rejects_invalid_python(tmp_path: Path):
+    context = ToolContext(
+        root=tmp_path,
+        args={
+            "candidate": {
+                "candidate_id": "bad",
+                "changed_files": {"module.py": "// not python\n"},
+                "original_hashes": {},
+            }
+        },
+        artifacts=ArtifactStore(),
+        tracer=JsonlTracer(),
+        session_id="test",
+    )
+
+    with pytest.raises(ToolValidationError) as exc_info:
+        apply_candidate(context)
+
+    assert "syntactically invalid" in str(exc_info.value)

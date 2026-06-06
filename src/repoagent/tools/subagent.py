@@ -17,7 +17,7 @@ from repoagent.runtime import AgentRuntime
 from repoagent.schema import AgentConfig
 from repoagent.tools.base import ToolContext, read_text_lossy, relpath, sha256_file, text_files
 from repoagent.tools.patching import apply_candidate
-from repoagent.tools.quality import run_lint_python, run_tests, static_scan
+from repoagent.tools.quality import run_lint_python, run_tests, semantic_probe, static_scan
 
 
 def _schema(**properties: str) -> dict[str, object]:
@@ -71,6 +71,8 @@ def register(registry: ToolRegistry) -> None:
             input_schema=_schema(
                 focus="string",
                 investigations="array",
+                prior_candidates="array",
+                prior_verifications="array",
                 model="string",
                 base_url="string",
                 timeout_seconds="number",
@@ -241,13 +243,29 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
                 "tests and repository evidence, author the smallest correct code change yourself, "
                 "and run tests after editing. You may use patch.replace_function_body when changing "
                 "one Python function; its body argument contains only body statements, never the def "
-                "line. Use fs.write_text for other minimal implementation edits. Tests are protected "
+                "line. Never return tool schema JSON, placeholder text, or comments standing in for "
+                "code; every mutation must be concrete executable implementation. Use fs.write_text "
+                "for other minimal implementation edits. Tests are protected "
                 "evidence: do not edit test files, assertions, or fixtures to make failures disappear. "
                 "Before any edit, read the test file and at least one non-test source file imported "
                 "or exercised by the tests, then use code.import_graph to follow local imports to "
-                "additional implementation files before choosing a patch target. Do not finish until "
-                "you have run tests before and after your attempted repair. If a tool is no longer "
-                "listed, choose a different currently listed tool."
+                "additional implementation files, and inspect TODO/FIXME implementation hints before "
+                "choosing a patch target. After source/import/TODO evidence, run quality.run_tests "
+                "inside this worker before taking snapshots or editing. After tests, import graph, and TODO evidence, call "
+                "code.repair_context to compose the current repair dossier. Use that dossier to patch "
+                "all independent implementation defects needed for the failing tests, including "
+                "multi-file failures. Prefer patch.replace_function_body for Python functions; use "
+                "fs.write_text only when a function-body patch cannot express the minimal repair. Do "
+                "not reread files after code.repair_context unless a typed tool error names a new "
+                "candidate path. Python mutation tools validate parseability and simple undefined "
+                "locals; if they reject an edit, use the typed error details to repair the edit rather "
+                "than repeating the same body. Do not finish until you have run tests before and after "
+                "your attempted repair. Treat prior candidate and verifier semantic failures as hard "
+                "failing specimens, not advisory text. If quality.semantic_probe is listed, run it after "
+                "visible tests pass; if it fails, repair the semantic contract before returning. "
+                "Do not repeat implementation patterns that verifier counterexamples already "
+                "disproved, such as binary float rounding in decimal-money code. If a tool is no "
+                "longer listed, choose a different currently listed tool."
             ),
             focus_tool_names=(
                 "repo.detect",
@@ -258,6 +276,7 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
                 "fs.write_text",
                 "code.api_surface",
                 "code.import_graph",
+                "code.repair_context",
                 "code.summarize_file",
                 "code.extract_symbols",
                 "code.complexity_estimate",
@@ -265,22 +284,39 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
                 "code.format_python_ast",
                 "quality.run_tests",
                 "quality.run_lint_python",
+                "quality.semantic_probe",
                 "patch.snapshot_file",
                 "patch.replace_function_body",
                 "patch.diff_file",
             ),
-            required_tool_counts={"quality.run_tests": 1, "fs.read_text": 1, "code.import_graph": 1},
+            required_tool_counts={
+                "quality.run_tests": 1,
+                "fs.read_text": 1,
+                "code.import_graph": 1,
+                "code.find_todos": 1,
+                "code.repair_context": 1,
+                "quality.semantic_probe": 1,
+            },
             repeat_tool_limits={
                 "quality.run_tests": 7,
-                "fs.read_text": 8,
-                "fs.write_text": 3,
-                "patch.replace_function_body": 3,
+                "quality.run_lint_python": 4,
+                "quality.semantic_probe": 4,
+                "code.format_python_ast": 4,
+                "fs.read_text": 5,
+                "fs.write_text": 4,
+                "patch.replace_function_body": 5,
             },
-            max_tool_calls_before_finish=20,
+            max_tool_calls_before_finish=28,
             use_default_repair_hints=False,
             mutation_tool_names=("patch.replace_function_body", "fs.write_text"),
-            pre_mutation_required_tools=("quality.run_tests", "fs.read_text", "code.import_graph"),
-            max_evidence_steps_before_mutation=9,
+            pre_mutation_required_tools=(
+                "quality.run_tests",
+                "fs.read_text",
+                "code.import_graph",
+                "code.find_todos",
+                "code.repair_context",
+            ),
+            max_evidence_steps_before_mutation=8,
             fallback_after_repair_failures=1,
             protect_test_files_from_mutation=True,
             require_source_read_before_mutation=True,
@@ -288,7 +324,14 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
             post_mutation_tool_names=(
                 "quality.run_tests",
                 "quality.run_lint_python",
+                "quality.semantic_probe",
                 "code.format_python_ast",
+            ),
+            finish_after_successful_post_mutation_validation=True,
+            post_mutation_success_tool_names=(
+                "quality.run_tests",
+                "quality.run_lint_python",
+                "quality.semantic_probe",
             ),
             required_arguments_by_tool={
                 "fs.read_text": ("path",),
@@ -306,16 +349,22 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
             },
         )
         investigations = list(ctx.args.get("investigations", []))
+        prior_candidates = list(ctx.args.get("prior_candidates", []))
+        prior_verifications = list(ctx.args.get("prior_verifications", []))
         objective = (
             str(ctx.args.get("focus", "Repair the failing tests without solution hints."))
             + "\nCompact independent investigator handoff:\n"
             + _investigator_handoff(investigations)
+            + "\nPrior rejected candidate feedback:\n"
+            + _candidate_handoff(prior_candidates)
+            + "\nPrior rejected verification feedback:\n"
+            + _verification_handoff(prior_verifications)
         )
         runtime = AgentRuntime(
             root=workspace,
             registry=_live_worker_registry(),
             model=planner,
-            config=AgentConfig(max_steps=22, compact_after=8, candidate_tool_count=90),
+            config=AgentConfig(max_steps=28, compact_after=8, candidate_tool_count=90),
             tracer=ctx.tracer,
             parent_session_id=ctx.session_id,
             parent_call_id=ctx.call_id,
@@ -323,11 +372,14 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
         )
         state = runtime.run(objective)
         final_tests = _quality_output(workspace, run_tests, {"args": ["-q"], "timeout_seconds": 60})
+        final_semantic = _quality_output(workspace, semantic_probe, {})
         changes = _workspace_changes(ctx.root, workspace)
         protected_changed_files = _protected_test_paths(changes["changed_files"])
         rejection_reasons = []
         if final_tests.get("returncode") != 0:
             rejection_reasons.append("candidate tests failed")
+        if final_semantic.get("ok") is not True:
+            rejection_reasons.append("candidate semantic probe failed")
         if not changes["changed_files"]:
             rejection_reasons.append("candidate made no changes")
         if protected_changed_files:
@@ -342,6 +394,7 @@ def repair_candidate(ctx: ToolContext) -> dict[str, object]:
             "tool_calls": state.total_steps,
             "tests_before": baseline,
             "tests_after": final_tests,
+            "semantic_after": final_semantic,
             **changes,
             "protected_changed_files": protected_changed_files,
             "source_changed_files": _source_paths(changes["changed_files"]),
@@ -371,7 +424,9 @@ def verify_candidate(ctx: ToolContext) -> dict[str, object]:
                 "You are an adversarial repair verifier. A candidate patch is already applied in an "
                 "isolated workspace. Attempt to disprove it: run tests, inspect the changed files, "
                 "and run static or syntax checks. Do not edit files. Finish only after tests and a "
-                "static scan have run."
+                "static scan have run. Prefer quality.semantic_probe when it is available; it "
+                "runs adversarial behavior checks that can disprove patches which merely satisfy "
+                "the visible tests."
             ),
             focus_tool_names=(
                 "repo.test_discovery",
@@ -383,9 +438,19 @@ def verify_candidate(ctx: ToolContext) -> dict[str, object]:
                 "quality.run_tests",
                 "quality.run_lint_python",
                 "quality.static_scan",
+                "quality.semantic_probe",
             ),
-            required_tool_counts={"quality.run_tests": 1, "quality.static_scan": 1},
-            repeat_tool_limits={"quality.run_tests": 1, "quality.static_scan": 1, "fs.read_text": 3},
+            required_tool_counts={
+                "quality.run_tests": 1,
+                "quality.static_scan": 1,
+                "quality.semantic_probe": 1,
+            },
+            repeat_tool_limits={
+                "quality.run_tests": 1,
+                "quality.static_scan": 1,
+                "quality.semantic_probe": 1,
+                "fs.read_text": 3,
+            },
             max_tool_calls_before_finish=7,
             use_default_repair_hints=False,
             required_arguments_by_tool={
@@ -411,6 +476,7 @@ def verify_candidate(ctx: ToolContext) -> dict[str, object]:
         tests = _quality_output(workspace, run_tests, {"args": ["-q"], "timeout_seconds": 60})
         lint = _quality_output(workspace, run_lint_python, {})
         scan = _quality_output(workspace, static_scan, {})
+        semantic = _quality_output(workspace, semantic_probe, {})
         protected_changed_files = _protected_test_paths(candidate.get("changed_files", {}))
         rejection_reasons = []
         if tests.get("returncode") != 0:
@@ -419,12 +485,15 @@ def verify_candidate(ctx: ToolContext) -> dict[str, object]:
             rejection_reasons.append("verification lint failed")
         if int(scan.get("count", 0)) != 0:
             rejection_reasons.append("verification static scan found issues")
+        if semantic.get("ok") is not True:
+            rejection_reasons.append("verification semantic probe failed")
         if protected_changed_files:
             rejection_reasons.append("candidate modified protected test files")
         approved = (
             tests.get("returncode") == 0
             and lint.get("ok") is True
             and int(scan.get("count", 0)) == 0
+            and semantic.get("ok") is True
             and not protected_changed_files
         )
         return {
@@ -439,6 +508,7 @@ def verify_candidate(ctx: ToolContext) -> dict[str, object]:
             "tests": tests,
             "lint": lint,
             "static_scan": scan,
+            "semantic_probe": semantic,
             "protected_changed_files": protected_changed_files,
             "rejection_reasons": rejection_reasons,
             "approved": approved,
@@ -525,6 +595,8 @@ def _live_planner(
     max_evidence_steps_before_mutation: int | None = None,
     fallback_after_repair_failures: int | None = None,
     post_mutation_tool_names: tuple[str, ...] = (),
+    finish_after_successful_post_mutation_validation: bool = False,
+    post_mutation_success_tool_names: tuple[str, ...] = ("quality.run_tests",),
     protect_test_files_from_mutation: bool = False,
     require_source_read_before_mutation: bool = False,
     require_imported_source_read_before_mutation: bool = False,
@@ -553,6 +625,8 @@ def _live_planner(
         pre_mutation_required_tools=pre_mutation_required_tools,
         max_evidence_steps_before_mutation=max_evidence_steps_before_mutation,
         post_mutation_tool_names=post_mutation_tool_names,
+        finish_after_successful_post_mutation_validation=finish_after_successful_post_mutation_validation,
+        post_mutation_success_tool_names=post_mutation_success_tool_names,
         protect_test_files_from_mutation=protect_test_files_from_mutation,
         require_source_read_before_mutation=require_source_read_before_mutation,
         require_imported_source_read_before_mutation=require_imported_source_read_before_mutation,
@@ -573,6 +647,7 @@ def _live_investigator_registry() -> ToolRegistry:
             "fs.search_text",
             "code.api_surface",
             "code.import_graph",
+            "code.repair_context",
             "code.summarize_file",
             "code.extract_symbols",
             "code.complexity_estimate",
@@ -598,6 +673,7 @@ def _live_worker_registry() -> ToolRegistry:
             "fs.write_text",
             "code.api_surface",
             "code.import_graph",
+            "code.repair_context",
             "code.summarize_file",
             "code.extract_symbols",
             "code.complexity_estimate",
@@ -605,6 +681,7 @@ def _live_worker_registry() -> ToolRegistry:
             "code.format_python_ast",
             "quality.run_tests",
             "quality.run_lint_python",
+            "quality.semantic_probe",
             "patch.snapshot_file",
             "patch.replace_function_body",
             "patch.diff_file",
@@ -626,6 +703,7 @@ def _live_verifier_registry() -> ToolRegistry:
             "quality.run_tests",
             "quality.run_lint_python",
             "quality.static_scan",
+            "quality.semantic_probe",
         ]
     )
 
@@ -700,6 +778,74 @@ def _investigator_handoff(investigations: list[object]) -> str:
                     for item in evidence[-6:]
                     if isinstance(item, dict)
                 ],
+            }
+        )
+    return json.dumps(summaries, default=str, sort_keys=True)[:3500]
+
+
+def _candidate_handoff(candidates: list[object]) -> str:
+    summaries = []
+    for raw in candidates[-4:]:
+        if not isinstance(raw, dict):
+            continue
+        semantic = raw.get("semantic_after", {})
+        if not isinstance(semantic, dict):
+            semantic = {}
+        semantic_contracts = semantic.get("contracts", [])
+        if not isinstance(semantic_contracts, list):
+            semantic_contracts = []
+        semantic_failures = semantic.get("failures", [])
+        if not isinstance(semantic_failures, list):
+            semantic_failures = []
+        tests = raw.get("tests_after", {})
+        if not isinstance(tests, dict):
+            tests = {}
+        changed_files = raw.get("changed_files", {})
+        if isinstance(changed_files, dict):
+            changed_file_names = sorted(str(path) for path in changed_files)[:8]
+        else:
+            changed_file_names = []
+        summaries.append(
+            {
+                "candidate_id": raw.get("candidate_id"),
+                "successful": raw.get("successful"),
+                "rejection_reasons": list(raw.get("rejection_reasons", []))[:8],
+                "changed_files": changed_file_names,
+                "test_returncode": tests.get("returncode"),
+                "semantic_ok": semantic.get("ok"),
+                "semantic_contracts": semantic_contracts[:6],
+                "semantic_failures": semantic_failures[:6],
+            }
+        )
+    return json.dumps(summaries, default=str, sort_keys=True)[:3500]
+
+
+def _verification_handoff(verifications: list[object]) -> str:
+    summaries = []
+    for raw in verifications[-4:]:
+        if not isinstance(raw, dict):
+            continue
+        semantic = raw.get("semantic_probe", {})
+        if not isinstance(semantic, dict):
+            semantic = {}
+        semantic_contracts = semantic.get("contracts", [])
+        if not isinstance(semantic_contracts, list):
+            semantic_contracts = []
+        semantic_failures = semantic.get("failures", [])
+        if not isinstance(semantic_failures, list):
+            semantic_failures = []
+        tests = raw.get("tests", {})
+        if not isinstance(tests, dict):
+            tests = {}
+        summaries.append(
+            {
+                "candidate_id": raw.get("candidate_id"),
+                "approved": raw.get("approved"),
+                "rejection_reasons": list(raw.get("rejection_reasons", []))[:8],
+                "test_returncode": tests.get("returncode"),
+                "semantic_ok": semantic.get("ok"),
+                "semantic_contracts": semantic_contracts[:6],
+                "semantic_failures": semantic_failures[:6],
             }
         )
     return json.dumps(summaries, default=str, sort_keys=True)[:3500]

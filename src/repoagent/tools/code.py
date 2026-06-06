@@ -36,6 +36,14 @@ def register(registry: ToolRegistry) -> None:
     add("complexity_estimate", "Estimate Python branch complexity per function.", complexity_estimate, path="string")
     add("detect_secrets", "Look for high-risk secret-like strings.", detect_secrets)
     add("import_graph", "Build a Python import graph.", import_graph)
+    add(
+        "repair_context",
+        "Compose failing tests, local imports, TODOs, symbols, and source excerpts into a repair dossier.",
+        repair_context,
+        tests="object",
+        import_graph="object",
+        todos="object",
+    )
     add("dead_code_hints", "Find private-looking symbols with no textual references.", dead_code_hints)
     add("api_surface", "List public classes and functions.", api_surface)
     add("docstring_coverage", "Estimate Python docstring coverage.", docstring_coverage)
@@ -156,6 +164,183 @@ def import_graph(ctx: ToolContext) -> dict[str, object]:
             key=lambda item: (str(item["path"]), str(item["module"])),
         )
     return {"imports": graph, "local_imports": local_imports}
+
+
+def repair_context(ctx: ToolContext) -> dict[str, object]:
+    tests = ctx.args.get("tests") if isinstance(ctx.args.get("tests"), dict) else {}
+    graph = ctx.args.get("import_graph") if isinstance(ctx.args.get("import_graph"), dict) else import_graph(ctx)
+    todos_output = ctx.args.get("todos") if isinstance(ctx.args.get("todos"), dict) else find_todos(ctx)
+    todos = todos_output.get("todos", []) if isinstance(todos_output, dict) else []
+    failure_text = "\n".join(
+        str(tests.get(key, ""))
+        for key in ("stdout_tail", "stderr_tail")
+        if isinstance(tests, dict)
+    )
+    local_imports = graph.get("local_imports", {}) if isinstance(graph, dict) else {}
+    candidate_files = _repair_candidate_files(ctx, failure_text, local_imports, todos)
+    source_excerpts = {}
+    patch_targets = []
+    for item in candidate_files[:8]:
+        path_text = str(item["path"])
+        path = ctx.path(path_text)
+        if not path.exists() or path.suffix != ".py":
+            continue
+        text = read_text_lossy(path, limit_chars=80_000)
+        source_excerpts[path_text] = _repair_excerpt(text)
+        for symbol in _top_level_symbols(path, text):
+            patch_targets.append(
+                {
+                    "path": path_text,
+                    **symbol,
+                    "reason": _target_reason(path_text, symbol, failure_text, todos),
+                }
+            )
+    return {
+        "failure_summary": _failure_summary(failure_text),
+        "candidate_files": candidate_files[:8],
+        "todos": todos[:12],
+        "patch_targets": patch_targets[:16],
+        "source_excerpts": source_excerpts,
+        "composed_from": {
+            "tests": bool(tests),
+            "import_graph": bool(graph),
+            "todos": bool(todos_output),
+        },
+    }
+
+
+def _repair_candidate_files(
+    ctx: ToolContext,
+    failure_text: str,
+    local_imports: object,
+    todos: object,
+) -> list[dict[str, object]]:
+    reasons: dict[str, set[str]] = {}
+
+    def add(path: object, reason: str) -> None:
+        if not path:
+            return
+        relative = str(path).replace("\\", "/").lstrip("./")
+        if not relative.endswith(".py"):
+            return
+        try:
+            resolved = ctx.path(relative)
+        except Exception:
+            return
+        if not resolved.exists():
+            return
+        reasons.setdefault(relpath(ctx.root, resolved), set()).add(reason)
+
+    for match in re.finditer(r"([A-Za-z0-9_./\\-]+\.py)", failure_text):
+        add(match.group(1), "mentioned in failing test output")
+
+    mentioned_paths = set(reasons)
+    if isinstance(local_imports, dict):
+        for importer, imports in local_imports.items():
+            importer_text = str(importer).replace("\\", "/")
+            if importer_text in mentioned_paths or _looks_like_test_path(importer_text):
+                add(importer_text, "test or failing stack file")
+                if isinstance(imports, list):
+                    for imported in imports:
+                        if isinstance(imported, dict):
+                            add(imported.get("path"), f"local import of {importer_text}")
+
+    if isinstance(todos, list):
+        for item in todos:
+            if isinstance(item, dict):
+                add(item.get("path"), "TODO/FIXME implementation hint")
+
+    if not reasons:
+        for path in text_files(ctx.root, limit=40):
+            if path.suffix == ".py":
+                add(relpath(ctx.root, path), "nearby Python source")
+
+    def priority(item: tuple[str, set[str]]) -> tuple[int, str]:
+        path, reason_set = item
+        score = 0
+        if _looks_like_test_path(path):
+            score += 6
+        if "TODO/FIXME implementation hint" in reason_set:
+            score -= 3
+        if any(reason.startswith("local import of") for reason in reason_set):
+            score -= 2
+        if "mentioned in failing test output" in reason_set:
+            score -= 1
+        return score, path
+
+    return [
+        {"path": path, "reasons": sorted(reason_set)}
+        for path, reason_set in sorted(reasons.items(), key=priority)
+    ]
+
+
+def _repair_excerpt(text: str, *, max_lines: int = 120) -> str:
+    lines = text.splitlines()
+    numbered = [f"{index}: {line}" for index, line in enumerate(lines[:max_lines], start=1)]
+    if len(lines) > max_lines:
+        numbered.append(f"... omitted {len(lines) - max_lines} later lines")
+    return "\n".join(numbered)
+
+
+def _top_level_symbols(path, text: str) -> list[dict[str, object]]:
+    tree = _parse(path)
+    if not tree:
+        return []
+    lines = text.splitlines()
+    symbols = []
+    for node in ast.iter_child_nodes(tree):
+        if not isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        start = max(1, getattr(node, "lineno", 1))
+        end = max(start, getattr(node, "end_lineno", start))
+        symbols.append(
+            {
+                "name": node.name,
+                "kind": type(node).__name__,
+                "line": start,
+                "end_line": end,
+                "excerpt": "\n".join(lines[start - 1 : min(end, start + 18)]),
+            }
+        )
+    return symbols
+
+
+def _target_reason(path: str, symbol: dict[str, object], failure_text: str, todos: object) -> str:
+    name = str(symbol.get("name", ""))
+    lowered_failure = failure_text.lower()
+    if name and name.lower() in lowered_failure:
+        return "symbol appears in failing test output"
+    if isinstance(todos, list):
+        for item in todos:
+            if isinstance(item, dict) and str(item.get("path")) == path:
+                line = item.get("line")
+                if isinstance(line, int) and symbol.get("line") <= line <= symbol.get("end_line"):
+                    return "TODO/FIXME marker is inside this symbol"
+    return "candidate implementation symbol"
+
+
+def _failure_summary(failure_text: str) -> dict[str, object]:
+    failed = []
+    for line in failure_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("FAILED "):
+            failed.append(stripped[:240])
+    assertion_lines = [
+        line.strip()[:240]
+        for line in failure_text.splitlines()
+        if "AssertionError" in line or line.strip().startswith("E       ")
+    ][:8]
+    return {
+        "failed_tests": failed[:12],
+        "assertions": assertion_lines,
+        "tail": failure_text[-1800:],
+    }
+
+
+def _looks_like_test_path(path: str) -> bool:
+    normalized = path.replace("\\", "/").lower()
+    name = normalized.rsplit("/", 1)[-1]
+    return "/tests/" in f"/{normalized}" or name.startswith("test_") or "_test." in name or ".test." in name
 
 
 def _local_python_modules(ctx: ToolContext, paths) -> dict[str, str]:

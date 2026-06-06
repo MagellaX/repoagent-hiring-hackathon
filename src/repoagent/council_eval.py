@@ -174,10 +174,10 @@ def _grade_trial(
         failures.append("final repository state did not pass tests")
     if roles.count("investigator") < 2:
         failures.append("fewer than two isolated investigator sessions")
-    if roles.count("repair-worker") < 2:
-        failures.append("fewer than two isolated repair-worker sessions")
-    if roles.count("verifier") < 2:
-        failures.append("fewer than two isolated verifier sessions")
+    if roles.count("repair-worker") < 1:
+        failures.append("fewer than one isolated repair-worker session")
+    if roles.count("verifier") < 1:
+        failures.append("fewer than one isolated verifier session")
     if audit.get("approved") is not True:
         failures.append("council decision audit did not approve a candidate")
     report_written = (target / "COUNCIL_REPORT.md").exists()
