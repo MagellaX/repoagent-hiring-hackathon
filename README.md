@@ -95,22 +95,7 @@ repoagent trace-summary --trace outputs/council-live-trace.jsonl `
   --output outputs/council-live-trace-summary.md
 ```
 
-## Requirement Map
 
-- **50+ tools / 4+ namespaces:** 84 tools across code, council, external, filesystem, patch,
-  planning, quality, repository, reporting, and subagent namespaces.
-- **Real subagents:** investigators, repair workers, and verifiers each receive isolated state,
-  copied workspaces, scoped registries, distinct session IDs, and return structured results.
-- **Long horizon:** the live parent completed 30 calls while compacting observations into durable
-  working memory and resolving later tool inputs from the artifact store. The frontier receipt runs
-  additionally preserve semantic file excerpts, test failures, and import edges through compaction.
-- **Production scaffolding:** JSONL observability, typed errors, exponential-backoff retries,
-  external-call rate limiting, hash-preconditioned parent mutation, durable atomic checkpoints,
-  outcome evaluation, trace summarization, and unit/integration tests.
-- **Composable tools:** investigators feed workers; candidates feed verifiers and ranking; the
-  ranked decision feeds audit; the audited candidate feeds guarded apply; the evidence chain feeds
-  the council report through structured references. The benchmark replay planner also supports
-  coordinated multi-file patch sequences.
 
 ## Inspect First
 
